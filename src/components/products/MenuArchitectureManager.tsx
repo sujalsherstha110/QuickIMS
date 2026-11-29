@@ -5,13 +5,23 @@ import {
   ChefHat, Layers, Sparkles, AlertTriangle, 
   Search, SlidersHorizontal, Package, Tag, 
   FolderTree, Flame, ChevronRight, CheckCircle2, RotateCcw,
-  RefreshCw, Boxes, Wine, Download, FileSpreadsheet, FileUp, Loader2
+  RefreshCw, Boxes, Wine, Download, FileSpreadsheet, FileUp, Loader2, ShieldCheck
 } from 'lucide-react';
 import { useApp } from '../../context/AppContext';
 import { Product, RecipeIngredient } from '../../types';
 import { formatNPR } from '../../utils/nepalFormatters';
 import { generateUniqueSKU, generateUniqueBarcode } from '../../utils/codeGenerator';
 import { Button } from '../common/Button';
+import { BulkDataSyncModal } from '../common/BulkDataSyncModal';
+import {
+  buildMenuExportRows as buildSharedMenuExportRows,
+  downloadFullCatalogWorkbook,
+  inferMenuDepartment
+} from '../../utils/bulkDataSync';
+import {
+  computeRecipeUnitCostFromStock,
+  normalizeUnitSymbol
+} from '../../utils/recipeUnitConversion';
 
 // Preset Palette Colors for Menu Tiles
 export const TILE_COLORS = [
@@ -60,9 +70,11 @@ export const MenuArchitectureManager: React.FC<MenuArchitectureManagerProps> = (
 }) => {
   const { 
     products, 
+    stockItems,
     addProduct, 
     addProductsBatch, 
     updateProduct, 
+    updateProductsBatch,
     deleteProduct, 
     deleteProductsBatch,
     adaptMenuToTaxInclusive,
@@ -226,9 +238,10 @@ export const MenuArchitectureManager: React.FC<MenuArchitectureManagerProps> = (
   const [isConfirmBusy, setIsConfirmBusy] = useState(false);
   const isConfirmBusyRef = useRef(false);
 
-  // Bulk Upload State
+  // Bulk Upload State (defaults to non-destructive 'upsert' so existing manual & bulk items are preserved)
   const [bulkCsvText, setBulkCsvText] = useState('');
-  const [bulkImportMode, setBulkImportMode] = useState<'append' | 'replace'>('append');
+  const [bulkImportMode, setBulkImportMode] = useState<'upsert' | 'append' | 'replace'>('upsert');
+  const [showFullSyncModal, setShowFullSyncModal] = useState(false);
   const [uploadedFileName, setUploadedFileName] = useState<string | null>(null);
   const [uploadedFileSize, setUploadedFileSize] = useState<string | null>(null);
   const [csvFeedback, setCsvFeedback] = useState<{ type: 'success' | 'error'; message: string } | null>(null);
@@ -847,12 +860,33 @@ export const MenuArchitectureManager: React.FC<MenuArchitectureManagerProps> = (
     setEditingItem(prev => {
       const updated = [...prev.recipeIngredients];
       const current = updated[index];
-      const merged = { ...current, ...updates };
+      const merged: RecipeIngredient = { ...current, ...updates };
 
-      // Recalculate total cost for line
+      if (updates.unit && updates.costPerUnit === undefined) {
+        const matchedRaw = (stockItems || []).find(
+          r => r.id === merged.ingredientId || (merged.ingredientName && r.name === merged.ingredientName)
+        );
+        if (matchedRaw) {
+          merged.stockUnit = normalizeUnitSymbol(matchedRaw.unit) || matchedRaw.unit;
+          merged.costPerUnit = computeRecipeUnitCostFromStock(
+            Number(matchedRaw.costPrice || 0),
+            matchedRaw.unit,
+            updates.unit
+          );
+        } else {
+          merged.costPerUnit = computeRecipeUnitCostFromStock(
+            Number(current.costPerUnit || 0),
+            current.unit,
+            updates.unit
+          );
+        }
+        merged.unit = normalizeUnitSymbol(updates.unit) || updates.unit;
+      }
+
+      // Recalculate total cost for line (2-decimal accuracy for small g/ml unit costs)
       const qty = typeof merged.quantityRequired === 'number' ? merged.quantityRequired : 0;
       const unitCost = typeof merged.costPerUnit === 'number' ? merged.costPerUnit : 0;
-      merged.totalCost = Math.round(qty * unitCost * 10) / 10;
+      merged.totalCost = Math.round(qty * unitCost * 100) / 100;
 
       updated[index] = merged;
       return { ...prev, recipeIngredients: updated };
@@ -919,13 +953,16 @@ export const MenuArchitectureManager: React.FC<MenuArchitectureManagerProps> = (
           setIsSavingItem(false);
           return;
         }
-        // Update existing item
+        // Update existing item (preserve previousPrice when price changes)
+        const existingProd = activeProducts.find(p => p.id === editingItem.id);
+        const priceChanged = existingProd && Number(existingProd.retailPrice ?? 0) !== Number(editingItem.price ?? 0);
         await updateProduct(editingItem.id, {
           name: trimmedName,
           sku: editingItem.sku,
           barcode: editingItem.barcode,
           hsCode: editingItem.hsCode || '',
           retailPrice: editingItem.price,
+          ...(priceChanged ? { previousPrice: Number(existingProd.retailPrice ?? 0) } : {}),
           wholesalePrice: editingItem.price,
           isTaxInclusive: editingItem.isTaxInclusive !== false,
           taxRatePercent: editingItem.taxRatePercent !== undefined ? editingItem.taxRatePercent : 13,
@@ -1107,10 +1144,13 @@ export const MenuArchitectureManager: React.FC<MenuArchitectureManagerProps> = (
       c.includes('name') || c.includes('item') || c.includes('dish') || 
       c.includes('title') || c.includes('product') || c.includes('particular') ||
       c.includes('price') || c.includes('rate') || c.includes('cost') || c.includes('mrp') || c.includes('amount') ||
-      c.includes('cat') || c.includes('dept') || c.includes('station')
+      c.includes('cat') || c.includes('dept') || c.includes('station') ||
+      c === 'id' || c === 'sku'
     );
 
     const colIndices = {
+      id: -1,
+      sku: -1,
       dept: -1,
       cat: -1,
       name: -1,
@@ -1118,12 +1158,23 @@ export const MenuArchitectureManager: React.FC<MenuArchitectureManagerProps> = (
       subCat: -1,
       prep: -1,
       color: -1,
-      routing: -1
+      routing: -1,
+      taxRate: -1,
+      taxIncl: -1
     };
 
     if (isHeaderRow) {
       firstLineCols.forEach((col, idx) => {
-        if (col.includes('subcat') || col.includes('sub-cat') || col.includes('sub cat') || col.includes('subtype')) {
+        const norm = col.replace(/[^a-z0-9]/g, '');
+        if (norm === 'id' || norm === 'productid' || norm === 'dishid' || norm === 'itemid') {
+          colIndices.id = idx;
+        } else if (norm === 'sku' || norm === 'itemcode' || norm === 'code') {
+          colIndices.sku = idx;
+        } else if (norm === 'taxratepercent' || norm === 'vat' || norm === 'vatpercent' || norm === 'taxpercent') {
+          colIndices.taxRate = idx;
+        } else if (norm === 'istaxinclusive' || norm === 'taxinclusive' || norm === 'vatinclusive') {
+          colIndices.taxIncl = idx;
+        } else if (col.includes('subcat') || col.includes('sub-cat') || col.includes('sub cat') || col.includes('subtype')) {
           colIndices.subCat = idx;
         } else if (col.includes('dept') || col.includes('department') || col.includes('division') || col.includes('section')) {
           colIndices.dept = idx;
@@ -1146,6 +1197,8 @@ export const MenuArchitectureManager: React.FC<MenuArchitectureManagerProps> = (
     const dataLines = isHeaderRow ? rawLines.slice(1) : rawLines;
     const rows: {
       id: number;
+      existingId?: string;
+      sku?: string;
       department: string;
       category: string;
       name: string;
@@ -1154,6 +1207,8 @@ export const MenuArchitectureManager: React.FC<MenuArchitectureManagerProps> = (
       prepStyle: string;
       tileColor: string;
       orderRoutingStation: 'kitchen' | 'bar';
+      taxRatePercent?: number;
+      isTaxInclusive?: boolean;
       isValid: boolean;
     }[] = [];
 
@@ -1164,6 +1219,8 @@ export const MenuArchitectureManager: React.FC<MenuArchitectureManagerProps> = (
       const cols = parseCsvLine(clean, delimiter).map(c => c.replace(/^["']|["']$/g, '').trim());
       if (cols.length === 0 || cols.every(c => !c)) return;
 
+      let existingId = '';
+      let sku = '';
       let dept = '';
       let cat = '';
       let name = '';
@@ -1172,8 +1229,12 @@ export const MenuArchitectureManager: React.FC<MenuArchitectureManagerProps> = (
       let prep = '';
       let color = '';
       let routing = '';
+      let taxRateStr = '';
+      let taxInclStr = '';
 
       if (isHeaderRow) {
+        existingId = colIndices.id >= 0 ? cols[colIndices.id] || '' : '';
+        sku = colIndices.sku >= 0 ? cols[colIndices.sku] || '' : '';
         dept = colIndices.dept >= 0 ? cols[colIndices.dept] || '' : '';
         cat = colIndices.cat >= 0 ? cols[colIndices.cat] || '' : '';
         name = colIndices.name >= 0 ? cols[colIndices.name] || '' : '';
@@ -1182,10 +1243,12 @@ export const MenuArchitectureManager: React.FC<MenuArchitectureManagerProps> = (
         prep = colIndices.prep >= 0 ? cols[colIndices.prep] || '' : '';
         color = colIndices.color >= 0 ? cols[colIndices.color] || '' : '';
         routing = colIndices.routing >= 0 ? cols[colIndices.routing] || '' : '';
+        taxRateStr = colIndices.taxRate >= 0 ? cols[colIndices.taxRate] || '' : '';
+        taxInclStr = colIndices.taxIncl >= 0 ? cols[colIndices.taxIncl] || '' : '';
 
         // If name wasn't detected by header, find the first non-numeric text column
         if (!name) {
-          const fallbackCol = cols.find((c, i) => i !== colIndices.price && isNaN(Number(c.replace(/[^0-9.]/g, ''))) && c.length > 0);
+          const fallbackCol = cols.find((c, i) => i !== colIndices.price && i !== colIndices.id && i !== colIndices.sku && isNaN(Number(c.replace(/[^0-9.]/g, ''))) && c.length > 0);
           if (fallbackCol) name = fallbackCol;
         }
       } else {
@@ -1245,6 +1308,16 @@ export const MenuArchitectureManager: React.FC<MenuArchitectureManagerProps> = (
       const cleanPriceNumber = parseFloat((priceStr || '').replace(/[^0-9.]/g, ''));
       const price = !isNaN(cleanPriceNumber) && cleanPriceNumber > 0 ? cleanPriceNumber : 250;
 
+      const parsedTaxRate = taxRateStr ? parseFloat(taxRateStr.replace(/[^0-9.]/g, '')) : undefined;
+      const taxRatePercent = parsedTaxRate !== undefined && Number.isFinite(parsedTaxRate) ? parsedTaxRate : undefined;
+
+      let isTaxInclusive: boolean | undefined = undefined;
+      if (taxInclStr) {
+        const tl = taxInclStr.trim().toLowerCase();
+        if (['yes', 'true', '1', 'y'].includes(tl)) isTaxInclusive = true;
+        else if (['no', 'false', '0', 'n'].includes(tl)) isTaxInclusive = false;
+      }
+
       // Smart routing station detection
       const routingLower = String(routing || '').toLowerCase();
       const deptLower = String(dept || '').toLowerCase();
@@ -1268,6 +1341,8 @@ export const MenuArchitectureManager: React.FC<MenuArchitectureManagerProps> = (
 
       rows.push({
         id: idx + 1,
+        existingId: existingId.trim() || undefined,
+        sku: sku.trim() || undefined,
         department: dept,
         category: cat,
         name,
@@ -1276,12 +1351,123 @@ export const MenuArchitectureManager: React.FC<MenuArchitectureManagerProps> = (
         prepStyle: prep,
         tileColor,
         orderRoutingStation: station,
+        taxRatePercent,
+        isTaxInclusive,
         isValid: Boolean(name && price > 0)
       });
     });
 
     return rows;
   }, [bulkCsvText]);
+
+  // Dry-run diff plan for non-destructive 'upsert' mode (matches manual AND bulk-uploaded items safely)
+  const menuDiffPreview = useMemo(() => {
+    const existingMenu = activeProducts.filter(
+      p => p.itemType !== 'raw_ingredient' && !String(p.category || '').toLowerCase().includes('raw')
+    );
+
+    const norm = (v?: string | null) => String(v || '').trim().toLowerCase().replace(/\s+/g, ' ');
+
+    const byId = new Map<string, Product>();
+    const bySku = new Map<string, Product>();
+    const byNameCat = new Map<string, Product>();
+    const nameBuckets = new Map<string, Product[]>();
+
+    existingMenu.forEach(p => {
+      byId.set(p.id, p);
+      if (p.sku) bySku.set(norm(p.sku), p);
+      byNameCat.set(`${norm(p.name)}::${norm(p.category)}`, p);
+      const nk = norm(p.name);
+      const arr = nameBuckets.get(nk) || [];
+      arr.push(p);
+      nameBuckets.set(nk, arr);
+    });
+
+    const items = parsedCsvRows.map(row => {
+      let matched: Product | undefined;
+      if (row.existingId) matched = byId.get(row.existingId);
+      if (!matched && row.sku) matched = bySku.get(norm(row.sku));
+      if (!matched) matched = byNameCat.get(`${norm(row.name)}::${norm(row.category)}`);
+      if (!matched) {
+        const bucket = nameBuckets.get(norm(row.name));
+        if (bucket && bucket.length === 1) matched = bucket[0];
+      }
+
+      if (!matched) {
+        return {
+          row,
+          action: 'create' as const,
+          existingProduct: undefined,
+          changedFields: ['New item'],
+          updatePatch: undefined
+        };
+      }
+
+      const changedFields: string[] = [];
+      const updatePatch: Partial<Product> = {};
+
+      if (matched.name !== row.name) {
+        changedFields.push(`Name: "${matched.name}" → "${row.name}"`);
+        updatePatch.name = row.name;
+      }
+      if (Number(matched.retailPrice ?? 0) !== Number(row.price)) {
+        changedFields.push(`Price: ${matched.retailPrice ?? 0} → ${row.price}`);
+        updatePatch.retailPrice = row.price;
+        updatePatch.wholesalePrice = row.price;
+      }
+      if (inferMenuDepartment(matched) !== row.department) {
+        changedFields.push(`Dept: ${inferMenuDepartment(matched)} → ${row.department}`);
+        updatePatch.department = row.department;
+      }
+      if ((matched.category || 'General') !== row.category) {
+        changedFields.push(`Cat: ${matched.category} → ${row.category}`);
+        updatePatch.category = row.category;
+      }
+      const curSub = matched.subCategory || matched.subcategory || 'Standard';
+      if (row.subCategory && curSub !== row.subCategory) {
+        changedFields.push(`SubCat: ${curSub} → ${row.subCategory}`);
+        updatePatch.subCategory = row.subCategory;
+        updatePatch.subcategory = row.subCategory;
+      }
+      const curPrep = matched.prepStyle || 'Normal';
+      if (row.prepStyle && curPrep !== row.prepStyle) {
+        changedFields.push(`Prep: ${curPrep} → ${row.prepStyle}`);
+        updatePatch.prepStyle = row.prepStyle;
+      }
+      if (row.tileColor && matched.tileColor !== row.tileColor) {
+        changedFields.push('Tile color');
+        updatePatch.tileColor = row.tileColor;
+      }
+      const curStation = matched.orderRoutingStation || (inferMenuDepartment(matched) === 'Drink' ? 'bar' : 'kitchen');
+      if (curStation !== row.orderRoutingStation) {
+        changedFields.push(`Station: ${curStation} → ${row.orderRoutingStation}`);
+        updatePatch.orderRoutingStation = row.orderRoutingStation;
+      }
+      if (row.taxRatePercent !== undefined && matched.taxRatePercent !== row.taxRatePercent) {
+        changedFields.push(`VAT: ${matched.taxRatePercent}% → ${row.taxRatePercent}%`);
+        updatePatch.taxRatePercent = row.taxRatePercent;
+      }
+      if (row.isTaxInclusive !== undefined && matched.isTaxInclusive !== row.isTaxInclusive) {
+        changedFields.push(`Tax Incl: ${row.isTaxInclusive ? 'Yes' : 'No'}`);
+        updatePatch.isTaxInclusive = row.isTaxInclusive;
+      }
+
+      return {
+        row,
+        action: (changedFields.length > 0 ? 'update' : 'unchanged') as 'update' | 'unchanged',
+        existingProduct: matched,
+        changedFields,
+        updatePatch: changedFields.length > 0 ? updatePatch : undefined
+      };
+    });
+
+    return {
+      items,
+      createCount: items.filter(i => i.action === 'create').length,
+      updateCount: items.filter(i => i.action === 'update').length,
+      unchangedCount: items.filter(i => i.action === 'unchanged').length
+    };
+  }, [parsedCsvRows, activeProducts]);
 
   // Handle Reading Uploaded File (.csv, .xlsx, .xls, .tsv, .txt)
   const handleFileRead = (file: File) => {
@@ -1304,12 +1490,14 @@ export const MenuArchitectureManager: React.FC<MenuArchitectureManagerProps> = (
         try {
           const buffer = e.target?.result as ArrayBuffer;
           const workbook = XLSX.read(buffer, { type: 'array' });
-          const firstSheetName = workbook.SheetNames[0];
-          if (!firstSheetName) {
+          const targetSheetName =
+            workbook.SheetNames.find(n => n.toLowerCase().includes('menu')) ||
+            workbook.SheetNames[0];
+          if (!targetSheetName) {
             setCsvFeedback({ type: 'error', message: 'The Excel workbook has no worksheets.' });
             return;
           }
-          const worksheet = workbook.Sheets[firstSheetName];
+          const worksheet = workbook.Sheets[targetSheetName];
           const csvText = XLSX.utils.sheet_to_csv(worksheet);
           setBulkCsvText(csvText);
           setUploadedFileName(file.name);
@@ -1317,7 +1505,7 @@ export const MenuArchitectureManager: React.FC<MenuArchitectureManagerProps> = (
           setUploadedFileSize(`${kb} KB`);
           setCsvFeedback({ 
             type: 'success', 
-            message: `Excel spreadsheet "${file.name}" loaded successfully! Review items preview below.` 
+            message: `Excel sheet "${targetSheetName}" from "${file.name}" loaded! Review Safe Sync preview below.` 
           });
         } catch (err) {
           console.error('Failed to parse Excel file:', err);
@@ -1481,32 +1669,7 @@ export const MenuArchitectureManager: React.FC<MenuArchitectureManagerProps> = (
   }, [activeProducts]);
 
   const buildMenuExportRows = () => {
-    return exportableMenuItems.map(item => {
-      const inferredDept = item.department || (
-        item.orderRoutingStation === 'bar' ||
-        item.itemType === 'beverage' ||
-        item.category === 'Alcohol' ||
-        item.category === 'Cold' ||
-        item.category === 'Hot' ||
-        item.category === 'Brewed Coffee'
-          ? 'Drink'
-          : 'Food'
-      );
-      const isDrink = inferredDept.toLowerCase() === 'drink' || item.orderRoutingStation === 'bar';
-      const station = item.orderRoutingStation === 'bar' ? 'bar' : (isDrink ? 'bar' : 'kitchen');
-      const tileColor = item.tileColor || hierarchy.categoryColors?.[item.category || ''] || (isDrink ? '#2563eb' : '#d97706');
-
-      return {
-        Department: inferredDept,
-        Category: item.category || 'General',
-        Name: item.name || '',
-        Price: Number(item.retailPrice ?? 0),
-        SubCategory: item.subCategory || item.subcategory || 'Standard',
-        PrepStyle: item.prepStyle || 'Normal',
-        TileColorHex: tileColor,
-        OrderRoutingStation: station,
-      };
-    });
+    return buildSharedMenuExportRows(activeProducts, hierarchy.categoryColors || {});
   };
 
   const handleExportMenuCsv = () => {
@@ -1524,7 +1687,7 @@ export const MenuArchitectureManager: React.FC<MenuArchitectureManagerProps> = (
       return str;
     };
 
-    const headers = ['Department', 'Category', 'Name', 'Price', 'SubCategory', 'PrepStyle', 'TileColorHex', 'OrderRoutingStation'];
+    const headers = Object.keys(rows[0]);
     const csvLines = [
       headers.join(','),
       ...rows.map(row => headers.map(h => escapeCsvCell(row[h as keyof typeof row])).join(','))
@@ -1544,7 +1707,7 @@ export const MenuArchitectureManager: React.FC<MenuArchitectureManagerProps> = (
 
     setCsvFeedback({
       type: 'success',
-      message: `Downloaded ${rows.length} menu item${rows.length === 1 ? '' : 's'} as ${filename}.`
+      message: `Downloaded ${rows.length} menu item${rows.length === 1 ? '' : 's'} (with ID & SKU keys for safe re-import) as ${filename}.`
     });
   };
 
@@ -1560,12 +1723,12 @@ export const MenuArchitectureManager: React.FC<MenuArchitectureManagerProps> = (
       const filename = `menu_catalog_export_${dateTag}.xlsx`;
       const wb = XLSX.utils.book_new();
       const ws = XLSX.utils.json_to_sheet(rows);
-      XLSX.utils.book_append_sheet(wb, ws, 'Menu Catalog');
+      XLSX.utils.book_append_sheet(wb, ws, 'Menu_Items');
       XLSX.writeFile(wb, filename);
 
       setCsvFeedback({
         type: 'success',
-        message: `Downloaded ${rows.length} menu item${rows.length === 1 ? '' : 's'} as ${filename}.`
+        message: `Downloaded ${rows.length} menu item${rows.length === 1 ? '' : 's'} (with ID & SKU keys) as ${filename}.`
       });
     } catch (e) {
       console.warn('Excel export fallback to CSV:', e);
@@ -1573,8 +1736,16 @@ export const MenuArchitectureManager: React.FC<MenuArchitectureManagerProps> = (
     }
   };
 
-  // Bulk Spreadsheet & CSV Processor with Append or Replace Mode + Hierarchy Sync
-  const executeBulkImport = async (mode: 'append' | 'replace') => {
+  const handleExportFullWorkbook = () => {
+    downloadFullCatalogWorkbook(products || [], stockItems || [], hierarchy.categoryColors || {});
+    setCsvFeedback({
+      type: 'success',
+      message: `Exported complete 3-tab Excel workbook (Menu_Items, Stock_Ingredients, Recipes_BOM) with ID/SKU keys.`
+    });
+  };
+
+  // Bulk Spreadsheet & CSV Processor with Safe Upsert, Append, or Replace Mode + Hierarchy Sync
+  const executeBulkImport = async (mode: 'upsert' | 'append' | 'replace') => {
     if (isProcessingBulkRef.current || Date.now() - lastBulkImportAtRef.current < 2000) {
       return;
     }
@@ -1592,86 +1763,168 @@ export const MenuArchitectureManager: React.FC<MenuArchitectureManagerProps> = (
     setIsProcessingBulk(true);
 
     try {
-      const existingMenuProductsToReplace = (products || []).filter(
-        p => p && p.itemType !== 'raw_ingredient' && !String(p.category || '').toLowerCase().includes('raw')
-      );
-      const replaceIds = mode === 'replace' ? existingMenuProductsToReplace.map(p => p.id) : [];
-      const replaceIdSet = new Set(replaceIds);
+      let updatedCount = 0;
+      let createdCount = 0;
+      let unchangedCount = 0;
 
-      // Keep SKUs/barcodes of products that remain after import
-      const remainingProducts = mode === 'replace'
-        ? (products || []).filter(p => p && !replaceIdSet.has(p.id))
-        : activeProducts;
+      if (mode === 'upsert') {
+        const diffItems = menuDiffPreview.items.filter(i => i.row.name && i.row.price > 0);
+        const toUpdate = diffItems
+          .filter(i => i.action === 'update' && i.existingProduct && i.updatePatch)
+          .map(i => ({ id: i.existingProduct!.id, updates: i.updatePatch! }));
+        const toCreateRows = diffItems
+          .filter(i => i.action === 'create')
+          .map(i => i.row);
+        unchangedCount = diffItems.filter(i => i.action === 'unchanged').length;
 
-      // 1. Prepare unique SKUs and Barcodes
-      const usedSkus = new Set(remainingProducts.map(p => p.sku).filter(Boolean));
-      const usedBarcodes = new Set(remainingProducts.map(p => p.barcode).filter(Boolean));
+        const usedSkus = new Set(activeProducts.map(p => p.sku).filter(Boolean));
+        const usedBarcodes = new Set(activeProducts.map(p => p.barcode).filter(Boolean));
 
-      const itemsToCreate = validRows.map((row, idx) => {
-        // Unique SKU
-        const prefix = (row.category || 'DISH').replace(/[^a-zA-Z]/g, '').slice(0, 3).toUpperCase() || 'DSH';
-        let counter = 100 + idx;
-        let candidateSku = `${prefix}-${counter}`;
-        while (usedSkus.has(candidateSku)) {
-          counter++;
-          candidateSku = `${prefix}-${counter}`;
+        const itemsToCreate = toCreateRows.map((row, idx) => {
+          const prefix = (row.category || 'DISH').replace(/[^a-zA-Z]/g, '').slice(0, 3).toUpperCase() || 'DSH';
+          let candidateSku = row.sku && !usedSkus.has(row.sku) ? row.sku : '';
+          if (!candidateSku) {
+            let counter = 100 + idx;
+            candidateSku = `${prefix}-${counter}`;
+            while (usedSkus.has(candidateSku)) {
+              counter++;
+              candidateSku = `${prefix}-${counter}`;
+            }
+          }
+          usedSkus.add(candidateSku);
+
+          let candidateBarcode = `890${Math.floor(1000000000 + Math.random() * 9000000000)}`;
+          while (usedBarcodes.has(candidateBarcode)) {
+            candidateBarcode = `890${Math.floor(1000000000 + Math.random() * 9000000000)}`;
+          }
+          usedBarcodes.add(candidateBarcode);
+
+          const cleanDept = row.department || 'Food';
+          const cleanCat = row.category || 'General';
+          const cleanSubCat = row.subCategory || 'Standard';
+          const cleanPrep = row.prepStyle || 'Normal';
+
+          return {
+            sku: candidateSku,
+            barcode: candidateBarcode,
+            name: row.name.trim(),
+            retailPrice: row.price,
+            costPrice: Math.round(row.price * 0.35),
+            wholesalePrice: row.price,
+            department: cleanDept,
+            category: cleanCat,
+            subCategory: cleanSubCat,
+            subcategory: cleanSubCat,
+            prepStyle: cleanPrep,
+            tileColor: row.tileColor,
+            orderRoutingStation: row.orderRoutingStation,
+            brand: 'In-House Kitchen',
+            baseUnit: 'Portion',
+            baseUnitSymbol: 'portion',
+            unit: 'portion',
+            alternativeUnits: [],
+            taxRatePercent: row.taxRatePercent ?? 13,
+            isTaxInclusive: row.isTaxInclusive ?? true,
+            trackStock: false,
+            currentStock: 0,
+            soldCount: 0,
+            reorderLevel: 0,
+            warehouseId: 'wh-main',
+            warehouseName: 'Main Kitchen Store',
+            hasVariants: false,
+            itemType: (cleanDept === 'Drink' || row.orderRoutingStation === 'bar') ? ('beverage' as const) : ('menu_item' as const),
+            status: 'active' as const
+          };
+        });
+
+        if (toUpdate.length > 0) {
+          await updateProductsBatch(toUpdate);
+          updatedCount = toUpdate.length;
         }
-        usedSkus.add(candidateSku);
-
-        // Unique Barcode
-        let candidateBarcode = `890${Math.floor(1000000000 + Math.random() * 9000000000)}`;
-        while (usedBarcodes.has(candidateBarcode)) {
-          candidateBarcode = `890${Math.floor(1000000000 + Math.random() * 9000000000)}`;
+        if (itemsToCreate.length > 0) {
+          await addProductsBatch(itemsToCreate);
+          createdCount = itemsToCreate.length;
         }
-        usedBarcodes.add(candidateBarcode);
+      } else {
+        const existingMenuProductsToReplace = (products || []).filter(
+          p => p && p.itemType !== 'raw_ingredient' && !String(p.category || '').toLowerCase().includes('raw')
+        );
+        const replaceIds = mode === 'replace' ? existingMenuProductsToReplace.map(p => p.id) : [];
+        const replaceIdSet = new Set(replaceIds);
 
-        const cleanDept = row.department || 'Food';
-        const cleanCat = row.category || 'General';
-        const cleanSubCat = row.subCategory || 'Standard';
-        const cleanPrep = row.prepStyle || 'Normal';
+        const remainingProducts = mode === 'replace'
+          ? (products || []).filter(p => p && !replaceIdSet.has(p.id))
+          : activeProducts;
 
-        return {
-          sku: candidateSku,
-          barcode: candidateBarcode,
-          name: row.name.trim(),
-          retailPrice: row.price,
-          costPrice: Math.round(row.price * 0.35),
-          wholesalePrice: row.price,
-          department: cleanDept,
-          category: cleanCat,
-          subCategory: cleanSubCat,
-          subcategory: cleanSubCat,
-          prepStyle: cleanPrep,
-          tileColor: row.tileColor,
-          orderRoutingStation: row.orderRoutingStation,
-          brand: 'In-House Kitchen',
-          baseUnit: 'Portion',
-          baseUnitSymbol: 'portion',
-          unit: 'portion',
-          alternativeUnits: [],
-          taxRatePercent: 13,
-          isTaxInclusive: true,
-          trackStock: false,
-          currentStock: 0,
-          soldCount: 0,
-          reorderLevel: 0,
-          warehouseId: 'wh-main',
-          warehouseName: 'Main Kitchen Store',
-          hasVariants: false,
-          itemType: (cleanDept === 'Drink' || row.orderRoutingStation === 'bar') ? ('beverage' as const) : ('menu_item' as const),
-          status: 'active' as const
-        };
-      });
+        const usedSkus = new Set(remainingProducts.map(p => p.sku).filter(Boolean));
+        const usedBarcodes = new Set(remainingProducts.map(p => p.barcode).filter(Boolean));
 
-      // 2. If replacing entire menu, remove previous menu items first (raw ingredients stay intact)
-      if (mode === 'replace' && replaceIds.length > 0) {
-        await deleteProductsBatch(replaceIds);
+        const itemsToCreate = validRows.map((row, idx) => {
+          const prefix = (row.category || 'DISH').replace(/[^a-zA-Z]/g, '').slice(0, 3).toUpperCase() || 'DSH';
+          let candidateSku = row.sku && !usedSkus.has(row.sku) ? row.sku : '';
+          if (!candidateSku) {
+            let counter = 100 + idx;
+            candidateSku = `${prefix}-${counter}`;
+            while (usedSkus.has(candidateSku)) {
+              counter++;
+              candidateSku = `${prefix}-${counter}`;
+            }
+          }
+          usedSkus.add(candidateSku);
+
+          let candidateBarcode = `890${Math.floor(1000000000 + Math.random() * 9000000000)}`;
+          while (usedBarcodes.has(candidateBarcode)) {
+            candidateBarcode = `890${Math.floor(1000000000 + Math.random() * 9000000000)}`;
+          }
+          usedBarcodes.add(candidateBarcode);
+
+          const cleanDept = row.department || 'Food';
+          const cleanCat = row.category || 'General';
+          const cleanSubCat = row.subCategory || 'Standard';
+          const cleanPrep = row.prepStyle || 'Normal';
+
+          return {
+            sku: candidateSku,
+            barcode: candidateBarcode,
+            name: row.name.trim(),
+            retailPrice: row.price,
+            costPrice: Math.round(row.price * 0.35),
+            wholesalePrice: row.price,
+            department: cleanDept,
+            category: cleanCat,
+            subCategory: cleanSubCat,
+            subcategory: cleanSubCat,
+            prepStyle: cleanPrep,
+            tileColor: row.tileColor,
+            orderRoutingStation: row.orderRoutingStation,
+            brand: 'In-House Kitchen',
+            baseUnit: 'Portion',
+            baseUnitSymbol: 'portion',
+            unit: 'portion',
+            alternativeUnits: [],
+            taxRatePercent: row.taxRatePercent ?? 13,
+            isTaxInclusive: row.isTaxInclusive ?? true,
+            trackStock: false,
+            currentStock: 0,
+            soldCount: 0,
+            reorderLevel: 0,
+            warehouseId: 'wh-main',
+            warehouseName: 'Main Kitchen Store',
+            hasVariants: false,
+            itemType: (cleanDept === 'Drink' || row.orderRoutingStation === 'bar') ? ('beverage' as const) : ('menu_item' as const),
+            status: 'active' as const
+          };
+        });
+
+        if (mode === 'replace' && replaceIds.length > 0) {
+          await deleteProductsBatch(replaceIds);
+        }
+
+        await addProductsBatch(itemsToCreate);
+        createdCount = itemsToCreate.length;
       }
 
-      // 3. Batch addition
-      await addProductsBatch(itemsToCreate);
-
-      // 4. Synchronize Departments, Categories, Subcategories & Colors into Hierarchy State
+      // Synchronize Departments, Categories, Subcategories & Colors into Hierarchy State
       const updatedDepartments: string[] = mode === 'replace'
         ? []
         : Array.from(new Set([...(hierarchy?.departments || ['Food', 'Drink', 'Combos'])]));
@@ -1683,7 +1936,7 @@ export const MenuArchitectureManager: React.FC<MenuArchitectureManagerProps> = (
         ? {}
         : { ...(hierarchy?.categoryColors || {}) };
 
-      if (mode === 'append') {
+      if (mode !== 'replace') {
         Object.keys(hierarchy?.categories || {}).forEach(dept => {
           updatedCategories[dept] = [...(hierarchy?.categories?.[dept] || [])];
         });
@@ -1742,7 +1995,6 @@ export const MenuArchitectureManager: React.FC<MenuArchitectureManagerProps> = (
 
       persistHierarchy(nextHierarchy);
 
-      // 5. Select the first imported department and category so user immediately sees imported items
       if (validRows[0]) {
         setSelectedDept(validRows[0].department);
         setSelectedCat(validRows[0].category);
@@ -1754,15 +2006,16 @@ export const MenuArchitectureManager: React.FC<MenuArchitectureManagerProps> = (
       setCsvFeedback({ 
         type: 'success', 
         message: mode === 'replace'
-          ? `Replaced previous menu (${replaceIds.length} items) with ${itemsToCreate.length} new dishes across ${uniqueCategoriesDiscovered.size} categories!`
-          : `Successfully added ${itemsToCreate.length} dishes across ${uniqueCategoriesDiscovered.size} categories into your menu catalog!`
+          ? `Replaced previous menu with ${createdCount} dishes across ${uniqueCategoriesDiscovered.size} categories.`
+          : mode === 'upsert'
+          ? `Safe merge complete: Updated ${updatedCount} existing menu item${updatedCount === 1 ? '' : 's'}, added ${createdCount} new dish${createdCount === 1 ? '' : 'es'}, and preserved ${unchangedCount} unchanged (recipes, add-ons & sales counts untouched).`
+          : `Successfully added ${createdCount} dishes across ${uniqueCategoriesDiscovered.size} categories into your menu catalog!`
       });
       setBulkCsvText('');
       setUploadedFileName(null);
       setUploadedFileSize(null);
-      setBulkImportMode('append');
+      setBulkImportMode('upsert');
 
-      // Smooth switch back to Studio view after brief confirmation
       setTimeout(() => {
         setActiveTab('browse');
       }, 1500);
@@ -2932,7 +3185,7 @@ export const MenuArchitectureManager: React.FC<MenuArchitectureManagerProps> = (
                         <div>
                           <label className="block text-3xs font-semibold text-slate-400 mb-0.5">Unit</label>
                           <select
-                            value={ing.unit || 'kg'}
+                            value={normalizeUnitSymbol(ing.unit) || 'kg'}
                             onChange={(e) => handleUpdateRecipeIngredient(idx, { unit: e.target.value })}
                             className="w-full p-1 text-xs font-semibold rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800"
                           >
@@ -3357,6 +3610,15 @@ export const MenuArchitectureManager: React.FC<MenuArchitectureManagerProps> = (
                 <FileSpreadsheet className="w-3.5 h-3.5" />
                 <span>Sample Excel (.xlsx)</span>
               </button>
+              <button
+                type="button"
+                onClick={() => setShowFullSyncModal(true)}
+                className="inline-flex items-center gap-1.5 px-3 py-2 bg-slate-900 hover:bg-slate-800 dark:bg-slate-100 dark:hover:bg-slate-200 text-white dark:text-slate-900 rounded-xl text-xs font-bold transition-colors cursor-pointer"
+                title="Open unified Menu + Stocks + Recipes bulk manager"
+              >
+                <ShieldCheck className="w-3.5 h-3.5" />
+                <span>Recipes &amp; Stocks Sync</span>
+              </button>
             </div>
           </div>
 
@@ -3371,7 +3633,7 @@ export const MenuArchitectureManager: React.FC<MenuArchitectureManagerProps> = (
                 </span>
               </h4>
               <p className="text-3xs text-slate-500 dark:text-slate-400 mt-0.5">
-                Export all items uploaded, created in Menu Studio, or edited so you can back up or update them in Excel/CSV.
+                Includes stable ID &amp; SKU keys so you can edit prices or categories in Excel/CSV and re-upload safely without duplicating existing items.
               </p>
             </div>
 
@@ -3384,7 +3646,7 @@ export const MenuArchitectureManager: React.FC<MenuArchitectureManagerProps> = (
                 title="Download current menu items as CSV"
               >
                 <Download className="w-3.5 h-3.5" />
-                <span>Download Menu (.csv)</span>
+                <span>Menu (.csv)</span>
               </button>
               <button
                 type="button"
@@ -3394,7 +3656,16 @@ export const MenuArchitectureManager: React.FC<MenuArchitectureManagerProps> = (
                 title="Download current menu items as Excel (.xlsx)"
               >
                 <FileSpreadsheet className="w-3.5 h-3.5" />
-                <span>Download Menu (.xlsx)</span>
+                <span>Menu (.xlsx)</span>
+              </button>
+              <button
+                type="button"
+                onClick={handleExportFullWorkbook}
+                className="inline-flex items-center gap-1.5 px-3 py-2 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-xs font-bold shadow-xs transition-colors cursor-pointer"
+                title="Download 3-tab Excel workbook with Menu_Items, Stock_Ingredients & Recipes_BOM"
+              >
+                <Layers className="w-3.5 h-3.5" />
+                <span>Full 3-Tab Workbook (.xlsx)</span>
               </button>
             </div>
           </div>
@@ -3509,14 +3780,28 @@ export const MenuArchitectureManager: React.FC<MenuArchitectureManagerProps> = (
           {/* PARSED ITEMS PREVIEW TABLE */}
           {parsedCsvRows.length > 0 && (
             <div className="space-y-2.5 pt-2">
-              <div className="flex items-center justify-between">
+              <div className="flex flex-wrap items-center justify-between gap-2">
                 <h4 className="text-xs font-black text-slate-800 dark:text-slate-200 uppercase tracking-wider flex items-center gap-1.5">
                   <CheckCircle2 className="w-3.5 h-3.5 text-emerald-500" />
                   <span>Items Detected for Import ({parsedCsvRows.length})</span>
                 </h4>
-                <span className="text-3xs text-slate-400 font-mono">
-                  Food items route to KDS • Drinks route to Bar BOT
-                </span>
+                {bulkImportMode === 'upsert' ? (
+                  <div className="flex items-center gap-2 text-3xs font-bold">
+                    <span className="px-2 py-0.5 rounded-full bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800">
+                      +{menuDiffPreview.createCount} New
+                    </span>
+                    <span className="px-2 py-0.5 rounded-full bg-amber-50 dark:bg-amber-950/60 text-amber-700 dark:text-amber-300 border border-amber-200 dark:border-amber-800">
+                      {menuDiffPreview.updateCount} Update Existing
+                    </span>
+                    <span className="px-2 py-0.5 rounded-full bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 border border-slate-200 dark:border-slate-700">
+                      {menuDiffPreview.unchangedCount} Unchanged
+                    </span>
+                  </div>
+                ) : (
+                  <span className="text-3xs text-slate-400 font-mono">
+                    Food items route to KDS • Drinks route to Bar BOT
+                  </span>
+                )}
               </div>
 
               <div className="border border-slate-200 dark:border-slate-700/80 rounded-2xl overflow-hidden shadow-2xs bg-white dark:bg-slate-900">
@@ -3525,6 +3810,7 @@ export const MenuArchitectureManager: React.FC<MenuArchitectureManagerProps> = (
                     <thead className="sticky top-0 bg-slate-100 dark:bg-slate-800/90 text-2xs uppercase font-extrabold text-slate-500 dark:text-slate-400 border-b border-slate-200 dark:border-slate-700">
                       <tr>
                         <th className="p-2.5 pl-3">#</th>
+                        {bulkImportMode === 'upsert' && <th className="p-2.5">Sync Action</th>}
                         <th className="p-2.5">Item Name</th>
                         <th className="p-2.5">Hierarchy (Dept &gt; Cat)</th>
                         <th className="p-2.5">SubCategory / Prep</th>
@@ -3533,40 +3819,66 @@ export const MenuArchitectureManager: React.FC<MenuArchitectureManagerProps> = (
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-100 dark:divide-slate-800/60 font-sans">
-                      {parsedCsvRows.slice(0, 15).map((row, idx) => (
-                        <tr key={idx} className="hover:bg-slate-50 dark:hover:bg-slate-800/40">
-                          <td className="p-2.5 pl-3 font-mono text-3xs text-slate-400">
-                            {idx + 1}
-                          </td>
-                          <td className="p-2.5 font-bold text-slate-900 dark:text-slate-100">
-                            <span>{row.name}</span>
-                          </td>
-                          <td className="p-2.5 text-2xs text-slate-600 dark:text-slate-300">
-                            <span className="font-bold text-slate-800 dark:text-slate-200">{row.department}</span>
-                            <span className="text-slate-400 mx-1">›</span>
-                            <span>{row.category}</span>
-                          </td>
-                          <td className="p-2.5 text-2xs text-slate-500">
-                            {row.subCategory} • {row.prepStyle}
-                          </td>
-                          <td className="p-2.5 text-right font-mono font-bold text-slate-900 dark:text-slate-100">
-                            {formatNPR(row.price)}
-                          </td>
-                          <td className="p-2.5 text-center pr-3">
-                            {row.orderRoutingStation === 'bar' ? (
-                              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-amber-50 dark:bg-amber-950/60 text-amber-700 dark:text-amber-300 border border-amber-200 dark:border-amber-800 text-3xs font-black uppercase">
-                                <Wine className="w-2.5 h-2.5" />
-                                <span>Bar (BOT)</span>
-                              </span>
-                            ) : (
-                              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-blue-50 dark:bg-blue-950/60 text-blue-700 dark:text-blue-300 border border-blue-200 dark:border-blue-800 text-3xs font-black uppercase">
-                                <ChefHat className="w-2.5 h-2.5" />
-                                <span>Kitchen (KDS)</span>
-                              </span>
+                      {menuDiffPreview.items.slice(0, 15).map((diff, idx) => {
+                        const row = diff.row;
+                        return (
+                          <tr key={idx} className="hover:bg-slate-50 dark:hover:bg-slate-800/40">
+                            <td className="p-2.5 pl-3 font-mono text-3xs text-slate-400">
+                              {idx + 1}
+                            </td>
+                            {bulkImportMode === 'upsert' && (
+                              <td className="p-2.5">
+                                {diff.action === 'create' ? (
+                                  <span className="inline-flex px-2 py-0.5 rounded-full bg-emerald-100 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 text-3xs font-black uppercase">
+                                    New
+                                  </span>
+                                ) : diff.action === 'update' ? (
+                                  <div>
+                                    <span className="inline-flex px-2 py-0.5 rounded-full bg-amber-100 dark:bg-amber-950/60 text-amber-700 dark:text-amber-300 text-3xs font-black uppercase">
+                                      Update
+                                    </span>
+                                    <p className="text-3xs text-slate-500 mt-0.5 max-w-[180px] truncate" title={diff.changedFields.join(', ')}>
+                                      {diff.changedFields.join(', ')}
+                                    </p>
+                                  </div>
+                                ) : (
+                                  <span className="inline-flex px-2 py-0.5 rounded-full bg-slate-100 dark:bg-slate-800 text-slate-500 text-3xs font-bold uppercase">
+                                    Same
+                                  </span>
+                                )}
+                              </td>
                             )}
-                          </td>
-                        </tr>
-                      ))}
+                            <td className="p-2.5 font-bold text-slate-900 dark:text-slate-100">
+                              <span>{row.name}</span>
+                              {row.sku && <span className="ml-1.5 text-3xs font-mono text-slate-400">{row.sku}</span>}
+                            </td>
+                            <td className="p-2.5 text-2xs text-slate-600 dark:text-slate-300">
+                              <span className="font-bold text-slate-800 dark:text-slate-200">{row.department}</span>
+                              <span className="text-slate-400 mx-1">›</span>
+                              <span>{row.category}</span>
+                            </td>
+                            <td className="p-2.5 text-2xs text-slate-500">
+                              {row.subCategory} • {row.prepStyle}
+                            </td>
+                            <td className="p-2.5 text-right font-mono font-bold text-slate-900 dark:text-slate-100">
+                              {formatNPR(row.price)}
+                            </td>
+                            <td className="p-2.5 text-center pr-3">
+                              {row.orderRoutingStation === 'bar' ? (
+                                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-amber-50 dark:bg-amber-950/60 text-amber-700 dark:text-amber-300 border border-amber-200 dark:border-amber-800 text-3xs font-black uppercase">
+                                  <Wine className="w-2.5 h-2.5" />
+                                  <span>Bar (BOT)</span>
+                                </span>
+                              ) : (
+                                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-blue-50 dark:bg-blue-950/60 text-blue-700 dark:text-blue-300 border border-blue-200 dark:border-blue-800 text-3xs font-black uppercase">
+                                  <ChefHat className="w-2.5 h-2.5" />
+                                  <span>Kitchen (KDS)</span>
+                                </span>
+                              )}
+                            </td>
+                          </tr>
+                        );
+                      })}
                     </tbody>
                   </table>
                 </div>
@@ -3580,12 +3892,36 @@ export const MenuArchitectureManager: React.FC<MenuArchitectureManagerProps> = (
             </div>
           )}
 
-          {/* Import Mode Selector: Option 1 (Add) vs Option 3 (Replace Entire Menu) */}
+          {/* Import Mode Selector: Safe Upsert (Default) vs Append vs Replace */}
           <div className="p-3.5 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-2.5 shadow-2xs">
             <span className="text-3xs font-bold text-slate-400 uppercase tracking-wider block">
               Import Behavior
             </span>
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5">
+              <button
+                type="button"
+                onClick={() => setBulkImportMode('upsert')}
+                className={`p-3 rounded-xl border text-left transition-all cursor-pointer ${
+                  bulkImportMode === 'upsert'
+                    ? 'bg-emerald-50/80 dark:bg-emerald-950/40 border-emerald-500 ring-1 ring-emerald-500'
+                    : 'bg-slate-50/60 dark:bg-slate-800/40 border-slate-200 dark:border-slate-700 hover:border-slate-300'
+                }`}
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className={`text-xs font-bold ${bulkImportMode === 'upsert' ? 'text-emerald-700 dark:text-emerald-300' : 'text-slate-800 dark:text-slate-200'}`}>
+                    Safe Update &amp; Add New
+                  </span>
+                  <span className={`w-3.5 h-3.5 rounded-full border-2 flex items-center justify-center ${
+                    bulkImportMode === 'upsert' ? 'border-emerald-600 bg-emerald-600' : 'border-slate-300 dark:border-slate-600'
+                  }`}>
+                    {bulkImportMode === 'upsert' && <span className="w-1.5 h-1.5 rounded-full bg-white" />}
+                  </span>
+                </div>
+                <p className="text-3xs text-slate-500 dark:text-slate-400 mt-1">
+                  Recommended: Matches existing manual &amp; bulk items by ID/SKU/Name, updates changes, adds new dishes, and preserves recipes, add-ons &amp; sales history.
+                </p>
+              </button>
+
               <button
                 type="button"
                 onClick={() => setBulkImportMode('append')}
@@ -3597,7 +3933,7 @@ export const MenuArchitectureManager: React.FC<MenuArchitectureManagerProps> = (
               >
                 <div className="flex items-center justify-between gap-2">
                   <span className={`text-xs font-bold ${bulkImportMode === 'append' ? 'text-blue-700 dark:text-blue-300' : 'text-slate-800 dark:text-slate-200'}`}>
-                    Add to Existing Menu
+                    Always Add New Copy
                   </span>
                   <span className={`w-3.5 h-3.5 rounded-full border-2 flex items-center justify-center ${
                     bulkImportMode === 'append' ? 'border-blue-600 bg-blue-600' : 'border-slate-300 dark:border-slate-600'
@@ -3606,7 +3942,7 @@ export const MenuArchitectureManager: React.FC<MenuArchitectureManagerProps> = (
                   </span>
                 </div>
                 <p className="text-3xs text-slate-500 dark:text-slate-400 mt-1">
-                  Adds all rows in this file alongside your current {exportableMenuItems.length} menu items.
+                  Creates fresh duplicate entries for all rows alongside your current {exportableMenuItems.length} menu items.
                 </p>
               </button>
 
@@ -3642,6 +3978,8 @@ export const MenuArchitectureManager: React.FC<MenuArchitectureManagerProps> = (
               {parsedCsvRows.length > 0 
                 ? (bulkImportMode === 'replace'
                     ? `Will replace ${exportableMenuItems.length} existing menu items with ${parsedCsvRows.length} items`
+                    : bulkImportMode === 'upsert'
+                    ? `Will update ${menuDiffPreview.updateCount}, add ${menuDiffPreview.createCount} new, preserve ${menuDiffPreview.unchangedCount} unchanged`
                     : `${parsedCsvRows.length} item${parsedCsvRows.length > 1 ? 's' : ''} ready to add into menu catalog`)
                 : 'Upload an Excel or CSV file above to proceed'}
             </span>
@@ -3653,21 +3991,25 @@ export const MenuArchitectureManager: React.FC<MenuArchitectureManagerProps> = (
               className={`px-5 py-2.5 disabled:opacity-50 disabled:cursor-not-allowed text-white text-xs font-black rounded-xl cursor-pointer transition-all shadow-md flex items-center gap-2 ${
                 bulkImportMode === 'replace'
                   ? 'bg-rose-600 hover:bg-rose-700 shadow-rose-600/20'
+                  : bulkImportMode === 'upsert'
+                  ? 'bg-emerald-600 hover:bg-emerald-700 shadow-emerald-600/20'
                   : 'bg-blue-600 hover:bg-blue-700 shadow-blue-600/20'
               }`}
             >
               {isProcessingBulk ? (
                 <>
                   <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                  <span>{bulkImportMode === 'replace' ? 'Replacing Menu...' : 'Importing Items...'}</span>
+                  <span>{bulkImportMode === 'replace' ? 'Replacing Menu...' : bulkImportMode === 'upsert' ? 'Applying Safe Sync...' : 'Importing Items...'}</span>
                 </>
               ) : (
                 <>
                   <Check className="w-3.5 h-3.5" />
                   <span>
                     {bulkImportMode === 'replace'
-                      ? `Replace Menu (${parsedCsvRows.length > 0 ? parsedCsvRows.length : 0} Items)`
-                      : `Add ${parsedCsvRows.length > 0 ? `${parsedCsvRows.length} ` : ''}Menu Items`}
+                      ? `Replace Menu (${parsedCsvRows.length} Items)`
+                      : bulkImportMode === 'upsert'
+                      ? `Apply Safe Sync (${menuDiffPreview.updateCount} Update, ${menuDiffPreview.createCount} New)`
+                      : `Add ${parsedCsvRows.length} Menu Items`}
                   </span>
                 </>
               )}
@@ -3781,6 +4123,12 @@ export const MenuArchitectureManager: React.FC<MenuArchitectureManagerProps> = (
           </div>
         </div>
       )}
+
+      <BulkDataSyncModal
+        isOpen={showFullSyncModal}
+        onClose={() => setShowFullSyncModal(false)}
+        initialFocus="full"
+      />
 
     </div>
   );

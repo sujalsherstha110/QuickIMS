@@ -19,6 +19,7 @@ import {
   getDefaultStaffModulePermissions 
 } from '../utils/staffPermissionUtils';
 import { sanitizeMenuHierarchyForTenant } from '../utils/menuHierarchyUtils';
+import { convertRecipeQtyToStockUnit } from '../utils/recipeUnitConversion';
 import {
   applyMergeTablesState,
   applySwapTablesState,
@@ -355,6 +356,7 @@ interface AppContextType {
   addProduct: (product: Omit<Product, 'id' | 'createdAt' | 'updatedAt'>) => Promise<Product>;
   addProductsBatch: (products: Omit<Product, 'id' | 'createdAt' | 'updatedAt'>[]) => Promise<Product[]>;
   updateProduct: (id: string, updates: Partial<Product>) => Promise<void>;
+  updateProductsBatch: (updatesList: { id: string; updates: Partial<Product> }[]) => Promise<void>;
   deleteProduct: (id: string, permanent?: boolean) => Promise<void>;
   deleteProductsBatch: (ids: string[]) => Promise<void>;
   adaptMenuToTaxInclusive: (forceAll?: boolean) => Promise<{ count: number; updated: number }>;
@@ -432,7 +434,9 @@ interface AppContextType {
   rawStockCategories: string[];
   addRawStockCategory: (categoryName: string) => Promise<string>;
   addStockItem: (item: Omit<StockItem, 'id' | 'createdAt' | 'updatedAt'>) => Promise<StockItem>;
+  addStockItemsBatch: (items: Omit<StockItem, 'id' | 'createdAt' | 'updatedAt'>[]) => Promise<StockItem[]>;
   updateStockItem: (id: string, updates: Partial<StockItem>) => Promise<void>;
+  updateStockItemsBatch: (updatesList: { id: string; updates: Partial<StockItem>; stockAdjustmentNote?: string }[]) => Promise<void>;
   deleteStockItem: (id: string) => Promise<void>;
   quickPurchaseStock: (stockId: string, quantity: number, unitCost: number, supplierId?: string, notes?: string) => Promise<void>;
   adjustStockItem: (stockId: string, newQuantity: number, reason: string) => Promise<void>;
@@ -3855,6 +3859,43 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }
   };
 
+  // Update Products Batch (Non-destructive merge update preserving existing IDs, recipes, add-ons & stats)
+  const updateProductsBatch = async (updatesList: { id: string; updates: Partial<Product> }[]) => {
+    if (!updatesList || updatesList.length === 0) return;
+    const updatedTimestamp = Date.now();
+    const updateMap = new Map<string, Partial<Product>>();
+    updatesList.forEach(entry => {
+      if (entry && entry.id) {
+        updateMap.set(entry.id, entry.updates);
+      }
+    });
+    if (updateMap.size === 0) return;
+
+    setProducts(prev => prev.map(p => {
+      const patch = updateMap.get(p.id);
+      return patch ? { ...p, ...patch, updatedAt: updatedTimestamp } : p;
+    }));
+
+    if (db && restaurantId && restaurantId !== 'restro_guest') {
+      try {
+        const entries = Array.from(updateMap.entries());
+        const chunk = 25;
+        for (let i = 0; i < entries.length; i += chunk) {
+          const slice = entries.slice(i, i + chunk);
+          await Promise.all(slice.map(([id, updates]) =>
+            setDoc(
+              doc(db, 'restaurants', restaurantId, 'products', id),
+              sanitizeForFirestore({ ...updates, restaurantId, updatedAt: updatedTimestamp }),
+              { merge: true }
+            )
+          ));
+        }
+      } catch (e) {
+        console.warn('Firestore batch product update warning (saved locally):', e);
+      }
+    }
+  };
+
   // Delete Product (Soft delete / deactivate or permanent remove)
   const deleteProduct = async (id: string, permanent: boolean = false) => {
     if (permanent) {
@@ -3990,6 +4031,74 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     return newItem;
   };
 
+  const addStockItemsBatch = async (itemsData: Omit<StockItem, 'id' | 'createdAt' | 'updatedAt'>[]): Promise<StockItem[]> => {
+    if (!itemsData || itemsData.length === 0) return [];
+    const timestamp = Date.now();
+    const newItems: StockItem[] = itemsData.map((data, idx) => ({
+      ...data,
+      id: (data as any).id || `raw-${timestamp}-${idx}-${Math.random().toString(36).substring(2, 7)}`,
+      restaurantId: (data as any).restaurantId || restaurantId,
+      status: data.status || 'active',
+      trackStock: data.trackStock !== undefined ? data.trackStock : true,
+      createdAt: timestamp + idx,
+      updatedAt: timestamp + idx
+    }));
+
+    setStockItems(prev => {
+      const updated = [...newItems, ...prev];
+      localStorage.setItem('quickims_stock_items', JSON.stringify(updated));
+      return updated;
+    });
+
+    const openingMovements: StockMovement[] = newItems
+      .filter(item => Number(item.currentStock || 0) > 0)
+      .map((item, idx) => ({
+        id: `stk-mov-${timestamp}-${idx}-${Math.random().toString(36).substring(2, 7)}`,
+        date: timestamp,
+        productId: item.id,
+        productName: item.name,
+        sku: item.sku || item.id,
+        warehouseId: currentWarehouseId,
+        warehouseName: item.storageLocation || 'Main Kitchen Store',
+        movementType: 'opening',
+        referenceId: 'OPENING-STOCK-BULK',
+        quantityIn: item.currentStock,
+        quantityOut: 0,
+        previousBalance: 0,
+        newBalance: item.currentStock,
+        unitCost: item.costPrice,
+        totalValue: item.currentStock * item.costPrice,
+        notes: `Bulk import opening inventory: ${item.name} (${item.unit})`,
+        performedBy: activeStaffUser?.name || activePOSStaff?.name || currentUser.name
+      }));
+
+    if (openingMovements.length > 0) {
+      setStockMovements(prev => [...openingMovements, ...prev]);
+    }
+
+    if (db && restaurantId && restaurantId !== 'restro_guest') {
+      try {
+        const chunk = 25;
+        for (let i = 0; i < newItems.length; i += chunk) {
+          const slice = newItems.slice(i, i + chunk);
+          await Promise.all(slice.map(item =>
+            setDoc(doc(db, 'restaurants', restaurantId, 'stock', item.id), sanitizeForFirestore(item))
+          ));
+        }
+        for (let i = 0; i < openingMovements.length; i += chunk) {
+          const mSlice = openingMovements.slice(i, i + chunk);
+          await Promise.all(mSlice.map(m =>
+            setDoc(doc(db, 'restaurants', restaurantId, 'stock_movements', m.id), sanitizeForFirestore({ ...m, restaurantId }))
+          ));
+        }
+      } catch (e) {
+        console.warn('Firestore bulk stock write warning (saved locally):', e);
+      }
+    }
+
+    return newItems;
+  };
+
   const updateStockItem = async (id: string, updates: Partial<StockItem>) => {
     const updatedTimestamp = Date.now();
     setStockItems(prev => {
@@ -4003,6 +4112,92 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         await setDoc(doc(db, 'restaurants', restaurantId, 'stock', id), sanitizeForFirestore({ ...updates, restaurantId, updatedAt: updatedTimestamp }), { merge: true });
       } catch (e) {
         console.warn('Firestore stock update warning (saved locally):', e);
+      }
+    }
+  };
+
+  const updateStockItemsBatch = async (
+    updatesList: { id: string; updates: Partial<StockItem>; stockAdjustmentNote?: string }[]
+  ) => {
+    if (!updatesList || updatesList.length === 0) return;
+    const updatedTimestamp = Date.now();
+    const updateMap = new Map<string, { updates: Partial<StockItem>; stockAdjustmentNote?: string }>();
+    updatesList.forEach(entry => {
+      if (entry && entry.id) {
+        updateMap.set(entry.id, { updates: entry.updates, stockAdjustmentNote: entry.stockAdjustmentNote });
+      }
+    });
+    if (updateMap.size === 0) return;
+
+    const movementsToLog: StockMovement[] = [];
+    const currentSnapshot = stockItems;
+
+    currentSnapshot.forEach((existing, idx) => {
+      const entry = updateMap.get(existing.id);
+      if (!entry) return;
+      if (entry.updates.currentStock !== undefined && entry.updates.currentStock !== existing.currentStock) {
+        const prevBal = Number(existing.currentStock || 0);
+        const newBal = Math.max(0, Number(entry.updates.currentStock || 0));
+        const delta = newBal - prevBal;
+        if (delta !== 0) {
+          movementsToLog.push({
+            id: `mov-bulk-${updatedTimestamp}-${idx}-${Math.random().toString(36).substring(2, 7)}`,
+            date: updatedTimestamp,
+            productId: existing.id,
+            productName: entry.updates.name || existing.name,
+            sku: entry.updates.sku || existing.sku || existing.id,
+            warehouseId: currentWarehouseId,
+            warehouseName: entry.updates.storageLocation || existing.storageLocation || 'Main Kitchen Store',
+            movementType: 'adjustment',
+            referenceId: 'BULK-STOCK-SYNC',
+            quantityIn: delta > 0 ? delta : 0,
+            quantityOut: delta < 0 ? Math.abs(delta) : 0,
+            previousBalance: prevBal,
+            newBalance: newBal,
+            unitCost: entry.updates.costPrice ?? existing.costPrice ?? 0,
+            totalValue: Math.abs(delta) * (entry.updates.costPrice ?? existing.costPrice ?? 0),
+            notes: entry.stockAdjustmentNote || 'Bulk spreadsheet stock sync',
+            performedBy: activeStaffUser?.name || activePOSStaff?.name || currentUser.name
+          });
+        }
+      }
+    });
+
+    setStockItems(prev => {
+      const updated = prev.map(s => {
+        const entry = updateMap.get(s.id);
+        return entry ? { ...s, ...entry.updates, updatedAt: updatedTimestamp } : s;
+      });
+      localStorage.setItem('quickims_stock_items', JSON.stringify(updated));
+      return updated;
+    });
+
+    if (movementsToLog.length > 0) {
+      setStockMovements(prev => [...movementsToLog, ...prev]);
+    }
+
+    if (db && restaurantId && restaurantId !== 'restro_guest') {
+      try {
+        const entries = Array.from(updateMap.entries());
+        const chunk = 25;
+        for (let i = 0; i < entries.length; i += chunk) {
+          const slice = entries.slice(i, i + chunk);
+          await Promise.all(slice.map(([id, entry]) =>
+            setDoc(
+              doc(db, 'restaurants', restaurantId, 'stock', id),
+              sanitizeForFirestore({ ...entry.updates, restaurantId, updatedAt: updatedTimestamp }),
+              { merge: true }
+            )
+          ));
+        }
+        for (let i = 0; i < movementsToLog.length; i += chunk) {
+          const mSlice = movementsToLog.slice(i, i + chunk);
+          await Promise.all(mSlice.map(m =>
+            setDoc(doc(db, 'restaurants', restaurantId, 'stock_movements', m.id), sanitizeForFirestore({ ...m, restaurantId }))
+          ));
+        }
+      } catch (e) {
+        console.warn('Firestore batch stock update warning (saved locally):', e);
       }
     }
   };
@@ -6363,11 +6558,13 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           menuItem.recipeIngredients.forEach(ing => {
             const rawItemIndex = updatedProducts.findIndex(p => p.id === ing.ingredientId);
             if (rawItemIndex >= 0) {
-              const currentStock = updatedProducts[rawItemIndex].currentStock;
-              const deduction = ing.quantityRequired * item.quantity;
+              const rawProd = updatedProducts[rawItemIndex];
+              const currentStock = rawProd.currentStock;
+              const convertedQty = convertRecipeQtyToStockUnit(ing.quantityRequired || 0, ing.unit, rawProd.unit || rawProd.baseUnitSymbol);
+              const deduction = convertedQty * item.quantity;
               updatedProducts[rawItemIndex] = {
-                ...updatedProducts[rawItemIndex],
-                currentStock: Math.max(0, currentStock - deduction)
+                ...rawProd,
+                currentStock: Number(Math.max(0, currentStock - deduction).toFixed(4))
               };
             }
           });
@@ -6397,8 +6594,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             if (stockIdx >= 0) {
               const sItem = updatedStock[stockIdx];
               if (sItem.trackStock !== false && ing.trackStock !== false) {
-                const deduction = Number(ing.quantityRequired || 0) * Number(item.quantity || 1);
-                const newBal = Math.max(0, Number(sItem.currentStock || 0) - deduction);
+                const convertedQty = convertRecipeQtyToStockUnit(Number(ing.quantityRequired || 0), ing.unit, sItem.unit);
+                const deduction = convertedQty * Number(item.quantity || 1);
+                const newBal = Number(Math.max(0, Number(sItem.currentStock || 0) - deduction).toFixed(4));
                 hasChanges = true;
                 updatedStock[stockIdx] = {
                   ...sItem,
@@ -6735,10 +6933,12 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             menuItem.recipeIngredients.forEach(ing => {
               const rawIndex = updated.findIndex(p => p.id === ing.ingredientId);
               if (rawIndex >= 0) {
-                const addBack = (ing.quantityRequired || 0) * actualCancelQty;
+                const rawProd = updated[rawIndex];
+                const convertedQty = convertRecipeQtyToStockUnit(ing.quantityRequired || 0, ing.unit, rawProd.unit || rawProd.baseUnitSymbol);
+                const addBack = convertedQty * actualCancelQty;
                 updated[rawIndex] = {
-                  ...updated[rawIndex],
-                  currentStock: (updated[rawIndex].currentStock || 0) + addBack
+                  ...rawProd,
+                  currentStock: Number(((rawProd.currentStock || 0) + addBack).toFixed(4))
                 };
               }
             });
@@ -6986,10 +7186,12 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           menuItem.recipeIngredients.forEach(ing => {
             const rawIndex = updated.findIndex(p => p.id === ing.ingredientId);
             if (rawIndex >= 0) {
-              const deductBack = (ing.quantityRequired || 0) * actualRestoreQty;
+              const rawProd = updated[rawIndex];
+              const convertedQty = convertRecipeQtyToStockUnit(ing.quantityRequired || 0, ing.unit, rawProd.unit || rawProd.baseUnitSymbol);
+              const deductBack = convertedQty * actualRestoreQty;
               updated[rawIndex] = {
-                ...updated[rawIndex],
-                currentStock: Math.max(0, (updated[rawIndex].currentStock || 0) - deductBack)
+                ...rawProd,
+                currentStock: Number(Math.max(0, (rawProd.currentStock || 0) - deductBack).toFixed(4))
               };
             }
           });
@@ -9210,12 +9412,13 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           let updated = [...prev];
           ingredientsToDeplete.forEach(ing => {
             if (ing.ingredientId && ing.trackStock !== false) {
-              const deduction = (ing.quantityRequired || 0) * recordData.quantity;
               updated = updated.map(p => {
                 if (p.id === ing.ingredientId) {
+                  const convertedQty = convertRecipeQtyToStockUnit(ing.quantityRequired || 0, ing.unit, p.unit || p.baseUnitSymbol);
+                  const deduction = convertedQty * recordData.quantity;
                   return {
                     ...p,
-                    currentStock: Math.max(0, (p.currentStock || 0) - deduction)
+                    currentStock: Number(Math.max(0, (p.currentStock || 0) - deduction).toFixed(4))
                   };
                 }
                 return p;
@@ -9558,6 +9761,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         addProduct,
         addProductsBatch,
         updateProduct,
+        updateProductsBatch,
         deleteProduct,
         deleteProductsBatch,
         adaptMenuToTaxInclusive,
@@ -9606,7 +9810,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         rawStockCategories,
         addRawStockCategory,
         addStockItem,
+        addStockItemsBatch,
         updateStockItem,
+        updateStockItemsBatch,
         deleteStockItem,
         quickPurchaseStock,
         adjustStockItem,

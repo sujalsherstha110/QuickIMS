@@ -2,7 +2,7 @@ import React, { useState, useMemo } from 'react';
 import { 
   Boxes, Warehouse as WarehouseIcon, Wrench, 
   History, Search, Filter, AlertTriangle, CheckCircle2,
-  Layers, Plus, X, ArrowLeftRight, ShoppingCart, Scale, Trash2
+  Layers, Plus, X, ArrowLeftRight, ShoppingCart, Scale, Trash2, FileSpreadsheet
 } from 'lucide-react';
 import { useApp } from '../../context/AppContext';
 import { formatNPR, formatDate } from '../../utils/nepalFormatters';
@@ -11,6 +11,7 @@ import { StockItemDetailModal } from './StockItemDetailModal';
 import { AddStockItemModal } from './AddStockItemModal';
 import { StockItem } from '../../types';
 import { Button } from '../common/Button';
+import { BulkDataSyncModal } from '../common/BulkDataSyncModal';
 
 interface InventoryViewProps {
   onNavigate?: (tab: string) => void;
@@ -31,6 +32,7 @@ export const InventoryView: React.FC<InventoryViewProps> = ({ onNavigate }) => {
   
   // Modal states
   const [showAddModal, setShowAddModal] = useState(false);
+  const [showBulkModal, setShowBulkModal] = useState(false);
   const [selectedStockItemForDetail, setSelectedStockItemForDetail] = useState<StockItem | null>(null);
 
   // Keep selected stock item in sync with fresh data in context
@@ -102,16 +104,26 @@ export const InventoryView: React.FC<InventoryViewProps> = ({ onNavigate }) => {
         </div>
 
         {/* Action Buttons */}
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-2 flex-wrap">
           {canWriteStock && (
-            <Button
-              variant="primary-arrow"
-              size="sm"
-              onClick={() => setShowAddModal(true)}
-              icon={<Plus className="w-3.5 h-3.5" />}
-            >
-              Add Stock Item
-            </Button>
+            <>
+              <button
+                type="button"
+                onClick={() => setShowBulkModal(true)}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 border border-slate-200 dark:border-slate-700 text-xs font-bold transition-colors cursor-pointer"
+              >
+                <FileSpreadsheet className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400" />
+                <span>Bulk Import / Export</span>
+              </button>
+              <Button
+                variant="primary-arrow"
+                size="sm"
+                onClick={() => setShowAddModal(true)}
+                icon={<Plus className="w-3.5 h-3.5" />}
+              >
+                Add Stock Item
+              </Button>
+            </>
           )}
         </div>
       </div>
@@ -511,6 +523,13 @@ export const InventoryView: React.FC<InventoryViewProps> = ({ onNavigate }) => {
         isOpen={!!activeDetailStockItem}
         stockItem={activeDetailStockItem}
         onClose={() => setSelectedStockItemForDetail(null)}
+      />
+
+      {/* MODAL: BULK STOCK, RECIPE & MENU SYNC */}
+      <BulkDataSyncModal
+        isOpen={showBulkModal}
+        onClose={() => setShowBulkModal(false)}
+        initialFocus="stocks"
       />
 
     </div>

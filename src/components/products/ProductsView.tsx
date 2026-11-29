@@ -9,6 +9,10 @@ import {
 import { useApp } from '../../context/AppContext';
 import { Product, UnitConversion, ProductCategory, RecipeIngredient } from '../../types';
 import { formatNPR, formatStockInUnits } from '../../utils/nepalFormatters';
+import {
+  computeRecipeUnitCostFromStock,
+  normalizeUnitSymbol
+} from '../../utils/recipeUnitConversion';
 import { 
   generateUniqueSKU, 
   generateUniqueBarcode, 
@@ -228,10 +232,27 @@ export const ProductsView: React.FC = () => {
     setFormData(prev => {
       const updated = [...prev.recipeIngredients];
       const current = updated[index];
-      const merged = { ...current, ...updates };
+      const merged: RecipeIngredient = { ...current, ...updates };
+      if (updates.unit && updates.costPerUnit === undefined) {
+        const matchedRaw = rawIngredients.find(r => r.id === merged.ingredientId);
+        if (matchedRaw) {
+          merged.costPerUnit = computeRecipeUnitCostFromStock(
+            Number(matchedRaw.costPrice || 0),
+            matchedRaw.baseUnitSymbol || matchedRaw.baseUnit,
+            updates.unit
+          );
+        } else {
+          merged.costPerUnit = computeRecipeUnitCostFromStock(
+            Number(current.costPerUnit || 0),
+            current.unit,
+            updates.unit
+          );
+        }
+        merged.unit = normalizeUnitSymbol(updates.unit) || updates.unit;
+      }
       const qty = typeof merged.quantityRequired === 'number' ? merged.quantityRequired : 0;
       const unitCost = typeof merged.costPerUnit === 'number' ? merged.costPerUnit : 0;
-      merged.totalCost = Math.round(qty * unitCost * 10) / 10;
+      merged.totalCost = Math.round(qty * unitCost * 100) / 100;
       updated[index] = merged;
       return { ...prev, recipeIngredients: updated };
     });
@@ -1791,13 +1812,13 @@ export const ProductsView: React.FC = () => {
                                 </td>
                                 <td className="p-2">
                                   <select
-                                    value={ing.unit}
+                                    value={normalizeUnitSymbol(ing.unit) || 'kg'}
                                     onChange={(e) => handleUpdateRecipeIngredient(idx, { unit: e.target.value })}
                                     className="w-full bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded p-1.5 text-xs font-mono text-slate-900 dark:text-slate-100"
                                   >
                                     <option value="kg">kg</option>
-                                    <option value="gm">gm</option>
-                                    <option value="ltr">ltr</option>
+                                    <option value="g">g</option>
+                                    <option value="L">L</option>
                                     <option value="ml">ml</option>
                                     <option value="pcs">pcs</option>
                                     <option value="portion">portion</option>

@@ -1,0 +1,790 @@
+import React, { useState, useMemo, useRef } from 'react';
+import {
+  X, Download, Upload, FileSpreadsheet, CheckCircle2, AlertTriangle,
+  Boxes, BookOpen, UtensilsCrossed, ShieldCheck, Loader2, RefreshCw, Sparkles
+} from 'lucide-react';
+import { useApp } from '../../context/AppContext';
+import { Button } from './Button';
+import { formatNPR } from '../../utils/nepalFormatters';
+import {
+  BulkSyncPlan,
+  ParsedBulkWorkbook,
+  RecipeSyncMode,
+  StockQtyPolicy,
+  buildBulkSyncPlan,
+  downloadFullCatalogWorkbook,
+  downloadRecipesFile,
+  downloadRecipesSampleFile,
+  downloadStockSampleFile,
+  downloadStocksFile,
+  parseUploadedWorkbookFile
+} from '../../utils/bulkDataSync';
+
+interface BulkDataSyncModalProps {
+  isOpen: boolean;
+  onClose: () => void;
+  initialFocus?: 'recipes' | 'stocks' | 'full';
+}
+
+export const BulkDataSyncModal: React.FC<BulkDataSyncModalProps> = ({
+  isOpen,
+  onClose,
+  initialFocus = 'recipes'
+}) => {
+  const {
+    products,
+    stockItems,
+    addProductsBatch,
+    updateProductsBatch,
+    addStockItemsBatch,
+    updateStockItemsBatch,
+    menuHierarchy,
+    updateMenuHierarchy
+  } = useApp();
+
+  const fileInputRef = useRef<HTMLInputElement>(null);
+  const [parsedWorkbook, setParsedWorkbook] = useState<ParsedBulkWorkbook | null>(null);
+  const [isDragging, setIsDragging] = useState(false);
+  const [isApplying, setIsApplying] = useState(false);
+  const [feedback, setFeedback] = useState<{ type: 'success' | 'error' | 'info'; message: string } | null>(null);
+
+  // Safety Policies (Non-Destructive Defaults)
+  const [stockQtyPolicy, setStockQtyPolicy] = useState<StockQtyPolicy>('keep');
+  const [recipeSyncMode, setRecipeSyncMode] = useState<RecipeSyncMode>('replace_listed_dishes');
+  const [autoCreateMissingIngredients, setAutoCreateMissingIngredients] = useState(true);
+  const [includeMenuUpdates, setIncludeMenuUpdates] = useState(true);
+  const [previewSection, setPreviewSection] = useState<'recipes' | 'stocks' | 'menu'>(
+    initialFocus === 'stocks' ? 'stocks' : 'recipes'
+  );
+
+  const fallbackKind: 'menu' | 'stock' | 'recipe' =
+    initialFocus === 'stocks' ? 'stock' : initialFocus === 'recipes' ? 'recipe' : 'menu';
+
+  const plan: BulkSyncPlan | null = useMemo(() => {
+    if (!parsedWorkbook) return null;
+    return buildBulkSyncPlan({
+      parsed: parsedWorkbook,
+      existingProducts: products || [],
+      existingStocks: stockItems || [],
+      stockQtyPolicy,
+      recipeSyncMode,
+      autoCreateMissingIngredients,
+      includeMenuUpdates
+    });
+  }, [
+    parsedWorkbook,
+    products,
+    stockItems,
+    stockQtyPolicy,
+    recipeSyncMode,
+    autoCreateMissingIngredients,
+    includeMenuUpdates
+  ]);
+
+  if (!isOpen) return null;
+
+  const handleFileSelected = async (file: File) => {
+    setFeedback(null);
+    const lower = file.name.toLowerCase();
+    if (!lower.endsWith('.xlsx') && !lower.endsWith('.xls') && !lower.endsWith('.csv') && !lower.endsWith('.txt')) {
+      setFeedback({ type: 'error', message: 'Please upload an Excel (.xlsx / .xls) or CSV (.csv) file.' });
+      return;
+    }
+
+    try {
+      const parsed = await parseUploadedWorkbookFile(file, fallbackKind);
+      setParsedWorkbook(parsed);
+
+      if (parsed.recipeRows.length > 0) setPreviewSection('recipes');
+      else if (parsed.stockRows.length > 0) setPreviewSection('stocks');
+      else if (parsed.menuRows.length > 0) setPreviewSection('menu');
+
+      const totalParsed = parsed.menuRows.length + parsed.stockRows.length + parsed.recipeRows.length;
+      if (totalParsed === 0) {
+        setFeedback({
+          type: 'error',
+          message: 'No valid Menu, Stock, or Recipe rows were detected in that file. Try downloading the sample or live workbook first.'
+        });
+      } else {
+        setFeedback({
+          type: 'info',
+          message: `Loaded "${file.name}" (${parsed.detectedSheets.join(', ')}). Review the dry-run preview below before saving.`
+        });
+      }
+    } catch (err: any) {
+      setFeedback({ type: 'error', message: err?.message || 'Failed to read spreadsheet file.' });
+    }
+  };
+
+  const handleApplySync = async () => {
+    if (!plan || isApplying) return;
+    setIsApplying(true);
+    setFeedback(null);
+
+    try {
+      // 1. Apply Menu Upserts (new + non-destructive merge updates)
+      const menuCreates = plan.menuActions
+        .filter(a => a.action === 'create' && a.payload)
+        .map(a => a.payload!);
+      const menuUpdates = plan.menuActions
+        .filter(a => a.action === 'update' && a.existingProduct && a.updatePatch)
+        .map(a => ({ id: a.existingProduct!.id, updates: a.updatePatch! }));
+
+      if (menuCreates.length > 0) {
+        await addProductsBatch(menuCreates);
+      }
+      if (menuUpdates.length > 0) {
+        await updateProductsBatch(menuUpdates);
+      }
+
+      // Sync hierarchy if new menu departments/categories were introduced
+      if ((menuCreates.length > 0 || menuUpdates.length > 0) && menuHierarchy && updateMenuHierarchy) {
+        const nextDepts = [...(menuHierarchy.departments || ['Food', 'Drink'])];
+        const nextCats: Record<string, string[]> = { ...(menuHierarchy.categories || {}) };
+        const nextSubs: Record<string, string[]> = { ...(menuHierarchy.subCategories || {}) };
+        const nextPreps: Record<string, string[]> = { ...(menuHierarchy.prepStyles || {}) };
+        const nextColors: Record<string, string> = { ...(menuHierarchy.categoryColors || {}) };
+        let hierarchyChanged = false;
+
+        plan.menuActions.forEach(act => {
+          const r = act.row;
+          if (!nextDepts.includes(r.department)) {
+            nextDepts.push(r.department);
+            hierarchyChanged = true;
+          }
+          const catList = nextCats[r.department] ? [...nextCats[r.department]] : [];
+          if (!catList.includes(r.category)) {
+            catList.push(r.category);
+            nextCats[r.department] = catList;
+            hierarchyChanged = true;
+          }
+          if (r.subCategory && r.subCategory !== 'Standard') {
+            const subList = nextSubs[r.category] ? [...nextSubs[r.category]] : [];
+            if (!subList.includes(r.subCategory)) {
+              subList.push(r.subCategory);
+              nextSubs[r.category] = subList;
+              hierarchyChanged = true;
+            }
+          }
+          if (r.prepStyle && r.prepStyle !== 'Normal') {
+            const prepList = nextPreps[r.category] ? [...nextPreps[r.category]] : [];
+            if (!prepList.includes(r.prepStyle)) {
+              prepList.push(r.prepStyle);
+              nextPreps[r.category] = prepList;
+              hierarchyChanged = true;
+            }
+          }
+          if (!nextColors[r.category] && r.tileColor) {
+            nextColors[r.category] = r.tileColor;
+            hierarchyChanged = true;
+          }
+        });
+
+        if (hierarchyChanged) {
+          await updateMenuHierarchy({
+            departments: nextDepts,
+            categories: nextCats,
+            subCategories: nextSubs,
+            prepStyles: nextPreps,
+            categoryColors: nextColors
+          });
+        }
+      }
+
+      // 2. Apply Stock / Ingredient Upserts + Auto-Created Ingredients
+      const stockCreates = [
+        ...plan.stockActions.filter(a => a.action === 'create' && a.payload).map(a => a.payload!),
+        ...plan.autoCreatedStocks
+      ];
+      const stockUpdates = plan.stockActions
+        .filter(a => a.action === 'update' && a.existingStock && a.updatePatch)
+        .map(a => ({
+          id: a.existingStock!.id,
+          updates: a.updatePatch!,
+          stockAdjustmentNote: `Bulk import (${stockQtyPolicy === 'add' ? 'added qty' : 'balance sync'})`
+        }));
+
+      if (stockCreates.length > 0) {
+        await addStockItemsBatch(stockCreates);
+      }
+      if (stockUpdates.length > 0) {
+        await updateStockItemsBatch(stockUpdates);
+      }
+
+      // 3. Apply Recipe BOM Updates on Listed Dishes ONLY
+      const recipeUpdates = plan.recipeActions
+        .filter(r => r.action === 'update' && r.nextIngredients.length > 0)
+        .map(r => ({
+          id: r.dishId,
+          updates: {
+            recipeIngredients: r.nextIngredients,
+            ...(r.nextTotalCost > 0 ? { costPrice: r.nextTotalCost } : {})
+          }
+        }));
+
+      if (recipeUpdates.length > 0) {
+        await updateProductsBatch(recipeUpdates);
+      }
+
+      const parts: string[] = [];
+      if (menuCreates.length + menuUpdates.length > 0) {
+        parts.push(`Menu (${menuCreates.length} added, ${menuUpdates.length} updated)`);
+      }
+      if (stockCreates.length + stockUpdates.length > 0) {
+        parts.push(`Stocks (${stockCreates.length} added, ${stockUpdates.length} updated)`);
+      }
+      if (recipeUpdates.length > 0) {
+        parts.push(`Recipes (${recipeUpdates.length} dishes updated)`);
+      }
+
+      setFeedback({
+        type: 'success',
+        message: parts.length > 0
+          ? `Safe sync completed: ${parts.join(' • ')}. All existing untouched items & live links were preserved.`
+          : 'Everything already matches your live records—no changes were needed.'
+      });
+      setParsedWorkbook(null);
+    } catch (err: any) {
+      setFeedback({
+        type: 'error',
+        message: err?.message || 'An error occurred while saving bulk changes.'
+      });
+    } finally {
+      setIsApplying(false);
+    }
+  };
+
+  const hasApplicableChanges = Boolean(
+    plan && (
+      plan.summary.menuCreate > 0 ||
+      plan.summary.menuUpdate > 0 ||
+      plan.summary.stockCreate > 0 ||
+      plan.summary.stockUpdate > 0 ||
+      plan.summary.autoCreateIngredients > 0 ||
+      plan.summary.recipeDishesUpdated > 0
+    )
+  );
+
+  return (
+    <div className="fixed inset-0 z-50 bg-slate-950/65 backdrop-blur-xs flex items-center justify-center p-3 sm:p-4 overflow-y-auto">
+      <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-3xl max-w-5xl w-full max-h-[92vh] flex flex-col shadow-2xl overflow-hidden animate-in fade-in zoom-in-95 duration-150">
+        {/* Header */}
+        <div className="p-4 sm:p-5 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-3 bg-slate-50/70 dark:bg-slate-900 shrink-0">
+          <div className="flex items-center gap-3">
+            <div className="w-10 h-10 rounded-2xl bg-indigo-600 text-white flex items-center justify-center shadow-md shadow-indigo-600/20 shrink-0">
+              <FileSpreadsheet className="w-5 h-5" />
+            </div>
+            <div>
+              <h2 className="text-sm sm:text-base font-black text-slate-900 dark:text-slate-100 flex items-center gap-2">
+                <span>Safe Bulk Import &amp; Export Manager</span>
+                <span className="text-3xs px-2 py-0.5 rounded-full bg-emerald-100 dark:bg-emerald-950 text-emerald-700 dark:text-emerald-300 font-bold border border-emerald-200 dark:border-emerald-800">
+                  Zero-Hamper Upsert
+                </span>
+              </h2>
+              <p className="text-3xs text-slate-500 dark:text-slate-400 mt-0.5">
+                Export, update, or add Recipes, Pantry Stocks, and Menu Items in bulk without deleting or breaking existing items.
+              </p>
+            </div>
+          </div>
+
+          <button
+            type="button"
+            onClick={onClose}
+            className="p-1.5 rounded-xl text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+          >
+            <X className="w-5 h-5" />
+          </button>
+        </div>
+
+        {/* Body */}
+        <div className="flex-1 overflow-y-auto p-4 sm:p-5 space-y-5">
+          {/* Safety Guarantee Strip */}
+          <div className="p-3 rounded-2xl bg-emerald-50/70 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-800/80 flex items-start gap-2.5 text-xs">
+            <ShieldCheck className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
+            <div className="text-emerald-900 dark:text-emerald-200 space-y-0.5">
+              <span className="font-bold">Existing Data Protection Active:</span>{' '}
+              <span className="text-emerald-800/90 dark:text-emerald-300/90">
+                Matching items update in-place keeping their IDs, existing recipes, add-ons, modifiers, and sales history intact. Items not listed in your file are never deleted.
+              </span>
+            </div>
+          </div>
+
+          {/* Step 1: Export Current Live Data or Sample Templates */}
+          <div className="grid grid-cols-1 lg:grid-cols-3 gap-3">
+            {/* Full 3-Tab Workbook */}
+            <div className="p-3.5 rounded-2xl bg-indigo-50/60 dark:bg-indigo-950/30 border border-indigo-200 dark:border-indigo-800/80 flex flex-col justify-between gap-3">
+              <div>
+                <div className="flex items-center gap-2 text-xs font-black text-indigo-900 dark:text-indigo-200">
+                  <Sparkles className="w-4 h-4 text-indigo-600 shrink-0" />
+                  <span>Full Live Workbook (3 Tabs)</span>
+                </div>
+                <p className="text-3xs text-indigo-700/80 dark:text-indigo-300/80 mt-1">
+                  Exports your current <strong>Menu_Items</strong>, <strong>Stock_Ingredients</strong>, and <strong>Recipes_BOM</strong> together with IDs so you can edit cleanly in Excel and re-upload.
+                </p>
+              </div>
+              <Button
+                variant="primary-arrow"
+                size="sm"
+                onClick={() => downloadFullCatalogWorkbook(products, stockItems, menuHierarchy?.categoryColors)}
+                icon={<Download className="w-3.5 h-3.5" />}
+              >
+                Export All 3 Tabs (.xlsx)
+              </Button>
+            </div>
+
+            {/* Recipes BOM */}
+            <div className="p-3.5 rounded-2xl bg-slate-50 dark:bg-slate-800/40 border border-slate-200 dark:border-slate-700/80 flex flex-col justify-between gap-3">
+              <div>
+                <div className="flex items-center gap-2 text-xs font-black text-slate-900 dark:text-slate-100">
+                  <BookOpen className="w-4 h-4 text-blue-600 shrink-0" />
+                  <span>Recipes &amp; BOM Mapping</span>
+                </div>
+                <p className="text-3xs text-slate-500 dark:text-slate-400 mt-1">
+                  Download existing dish ingredient recipes (plus Dish &amp; Stock reference tabs) or grab a starter sample.
+                </p>
+              </div>
+              <div className="flex items-center gap-1.5 flex-wrap">
+                <button
+                  type="button"
+                  onClick={() => downloadRecipesFile(products, stockItems, 'xlsx')}
+                  className="px-2.5 py-1.5 rounded-xl bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-2xs font-bold text-slate-700 dark:text-slate-200 hover:bg-slate-100 cursor-pointer flex items-center gap-1"
+                >
+                  <Download className="w-3 h-3 text-blue-600" />
+                  <span>Export .xlsx</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => downloadRecipesSampleFile(products, stockItems, 'xlsx')}
+                  className="px-2.5 py-1.5 rounded-xl bg-blue-50 dark:bg-blue-950/60 border border-blue-200 dark:border-blue-800 text-2xs font-bold text-blue-700 dark:text-blue-300 hover:bg-blue-100 cursor-pointer"
+                >
+                  Sample .xlsx
+                </button>
+                <button
+                  type="button"
+                  onClick={() => downloadRecipesSampleFile(products, stockItems, 'csv')}
+                  className="px-2.5 py-1.5 rounded-xl bg-blue-50 dark:bg-blue-950/60 border border-blue-200 dark:border-blue-800 text-2xs font-bold text-blue-700 dark:text-blue-300 hover:bg-blue-100 cursor-pointer"
+                >
+                  Sample .csv
+                </button>
+              </div>
+            </div>
+
+            {/* Pantry Stocks */}
+            <div className="p-3.5 rounded-2xl bg-slate-50 dark:bg-slate-800/40 border border-slate-200 dark:border-slate-700/80 flex flex-col justify-between gap-3">
+              <div>
+                <div className="flex items-center gap-2 text-xs font-black text-slate-900 dark:text-slate-100">
+                  <Boxes className="w-4 h-4 text-emerald-600 shrink-0" />
+                  <span>Pantry Stocks &amp; Ingredients</span>
+                </div>
+                <p className="text-3xs text-slate-500 dark:text-slate-400 mt-1">
+                  Export your {stockItems.length} raw stock items to adjust unit costs/thresholds or bulk-add new pantry ingredients.
+                </p>
+              </div>
+              <div className="flex items-center gap-1.5 flex-wrap">
+                <button
+                  type="button"
+                  onClick={() => {
+                    const ok = downloadStocksFile(stockItems, 'xlsx');
+                    if (!ok) setFeedback({ type: 'info', message: 'No existing stock items yet—use Sample .xlsx below.' });
+                  }}
+                  className="px-2.5 py-1.5 rounded-xl bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-2xs font-bold text-slate-700 dark:text-slate-200 hover:bg-slate-100 cursor-pointer flex items-center gap-1"
+                >
+                  <Download className="w-3 h-3 text-emerald-600" />
+                  <span>Export .xlsx</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => downloadStockSampleFile('xlsx')}
+                  className="px-2.5 py-1.5 rounded-xl bg-emerald-50 dark:bg-emerald-950/60 border border-emerald-200 dark:border-emerald-800 text-2xs font-bold text-emerald-700 dark:text-emerald-300 hover:bg-emerald-100 cursor-pointer"
+                >
+                  Sample .xlsx
+                </button>
+                <button
+                  type="button"
+                  onClick={() => downloadStockSampleFile('csv')}
+                  className="px-2.5 py-1.5 rounded-xl bg-emerald-50 dark:bg-emerald-950/60 border border-emerald-200 dark:border-emerald-800 text-2xs font-bold text-emerald-700 dark:text-emerald-300 hover:bg-emerald-100 cursor-pointer"
+                >
+                  Sample .csv
+                </button>
+              </div>
+            </div>
+          </div>
+
+          {/* Feedback */}
+          {feedback && (
+            <div className={`p-3 rounded-2xl flex items-center justify-between gap-2 text-xs font-bold border ${
+              feedback.type === 'success'
+                ? 'bg-emerald-50 dark:bg-emerald-950/60 border-emerald-300 dark:border-emerald-800 text-emerald-800 dark:text-emerald-200'
+                : feedback.type === 'error'
+                ? 'bg-rose-50 dark:bg-rose-950/60 border-rose-300 dark:border-rose-800 text-rose-800 dark:text-rose-200'
+                : 'bg-blue-50 dark:bg-blue-950/60 border-blue-300 dark:border-blue-800 text-blue-800 dark:text-blue-200'
+            }`}>
+              <div className="flex items-center gap-2">
+                {feedback.type === 'success' ? (
+                  <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+                ) : (
+                  <AlertTriangle className="w-4 h-4 shrink-0" />
+                )}
+                <span>{feedback.message}</span>
+              </div>
+              <button type="button" onClick={() => setFeedback(null)} className="p-1 opacity-70 hover:opacity-100 cursor-pointer">
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          )}
+
+          {/* Step 2: Upload Dropzone */}
+          <div>
+            <input
+              ref={fileInputRef}
+              type="file"
+              accept=".xlsx,.xls,.csv,.txt"
+              onChange={e => {
+                const file = e.target.files?.[0];
+                if (file) void handleFileSelected(file);
+                e.target.value = '';
+              }}
+              className="hidden"
+            />
+            <div
+              onDragOver={e => {
+                e.preventDefault();
+                setIsDragging(true);
+              }}
+              onDragLeave={() => setIsDragging(false)}
+              onDrop={e => {
+                e.preventDefault();
+                setIsDragging(false);
+                const file = e.dataTransfer.files?.[0];
+                if (file) void handleFileSelected(file);
+              }}
+              onClick={() => fileInputRef.current?.click()}
+              className={`p-6 border-2 border-dashed rounded-2xl text-center flex flex-col items-center justify-center gap-2 cursor-pointer transition-all ${
+                isDragging
+                  ? 'border-indigo-500 bg-indigo-50/70 dark:bg-indigo-950/40'
+                  : 'border-slate-300 dark:border-slate-700 hover:border-indigo-400 bg-slate-50/60 dark:bg-slate-800/30'
+              }`}
+            >
+              <Upload className="w-6 h-6 text-indigo-600" />
+              <div className="text-xs font-bold text-slate-800 dark:text-slate-200">
+                {parsedWorkbook ? `Uploaded: ${parsedWorkbook.fileName} (Click to replace file)` : 'Click or drag & drop your Excel (.xlsx / .xls) or CSV file'}
+              </div>
+              <p className="text-3xs text-slate-500 max-w-xl">
+                Automatically detects multi-tab workbooks (Menu_Items, Stock_Ingredients, Recipes_BOM), stacked dish-card Excel sheets (INGREDIENTS / UOM / QTY USED / COST), or single CSV files and previews every change before touching live data.
+              </p>
+            </div>
+          </div>
+
+          {/* Step 3: Safety Controls & Dry-Run Diff Preview */}
+          {parsedWorkbook && plan && (
+            <div className="space-y-4">
+              {/* Policy Controls */}
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-3 p-3.5 rounded-2xl bg-slate-50 dark:bg-slate-800/40 border border-slate-200 dark:border-slate-700/80 text-xs">
+                <div className="space-y-1.5">
+                  <label className="text-2xs font-black text-slate-700 dark:text-slate-300 uppercase tracking-wider">
+                    Existing Stock Quantity Safety Policy
+                  </label>
+                  <select
+                    value={stockQtyPolicy}
+                    onChange={e => setStockQtyPolicy(e.target.value as StockQtyPolicy)}
+                    className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-bold text-slate-800 dark:text-slate-100"
+                  >
+                    <option value="keep">Keep Existing Live Stock Balances Untouched (Recommended)</option>
+                    <option value="add">Add File Quantity onto Existing Live Stock</option>
+                    <option value="overwrite">Overwrite Live Stock Balance with File Value</option>
+                  </select>
+                </div>
+
+                <div className="space-y-1.5">
+                  <label className="text-2xs font-black text-slate-700 dark:text-slate-300 uppercase tracking-wider">
+                    Recipe BOM Update Mode (Untouched Dishes Stay Safe)
+                  </label>
+                  <select
+                    value={recipeSyncMode}
+                    onChange={e => setRecipeSyncMode(e.target.value as RecipeSyncMode)}
+                    className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-bold text-slate-800 dark:text-slate-100"
+                  >
+                    <option value="replace_listed_dishes">Update Recipes for Listed Dishes Only (Recommended)</option>
+                    <option value="append_ingredients">Merge / Add Ingredients Into Listed Dishes</option>
+                  </select>
+                </div>
+
+                <label className="flex items-center gap-2 text-2xs font-bold text-slate-700 dark:text-slate-300 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={autoCreateMissingIngredients}
+                    onChange={e => setAutoCreateMissingIngredients(e.target.checked)}
+                    className="rounded accent-indigo-600"
+                  />
+                  <span>Auto-create missing pantry ingredients referenced in Recipes_BOM</span>
+                </label>
+
+                {parsedWorkbook.menuRows.length > 0 && (
+                  <label className="flex items-center gap-2 text-2xs font-bold text-slate-700 dark:text-slate-300 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={includeMenuUpdates}
+                      onChange={e => setIncludeMenuUpdates(e.target.checked)}
+                      className="rounded accent-indigo-600"
+                    />
+                    <span>Apply safe updates &amp; additions from Menu_Items ({parsedWorkbook.menuRows.length} rows)</span>
+                  </label>
+                )}
+              </div>
+
+              {/* Summary Strip */}
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 text-xs">
+                <div className="p-3 rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900">
+                  <div className="text-3xs font-bold text-slate-400 uppercase">Recipes BOM</div>
+                  <div className="text-sm font-black text-blue-600 mt-0.5">
+                    {plan.summary.recipeDishesUpdated} dishes to update
+                  </div>
+                  <div className="text-3xs text-slate-500">{plan.summary.recipeDishesUnchanged} unchanged</div>
+                </div>
+
+                <div className="p-3 rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900">
+                  <div className="text-3xs font-bold text-slate-400 uppercase">Stock Ingredients</div>
+                  <div className="text-sm font-black text-emerald-600 mt-0.5">
+                    +{plan.summary.stockCreate + plan.summary.autoCreateIngredients} new / ~{plan.summary.stockUpdate} upd
+                  </div>
+                  <div className="text-3xs text-slate-500">{plan.summary.stockUnchanged} unchanged</div>
+                </div>
+
+                <div className="p-3 rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900">
+                  <div className="text-3xs font-bold text-slate-400 uppercase">Menu Items</div>
+                  <div className="text-sm font-black text-indigo-600 mt-0.5">
+                    +{plan.summary.menuCreate} new / ~{plan.summary.menuUpdate} upd
+                  </div>
+                  <div className="text-3xs text-slate-500">{plan.summary.menuUnchanged} unchanged</div>
+                </div>
+
+                <div className="p-3 rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900">
+                  <div className="text-3xs font-bold text-slate-400 uppercase">Warnings</div>
+                  <div className={`text-sm font-black mt-0.5 ${plan.summary.warningsCount > 0 ? 'text-amber-600' : 'text-emerald-600'}`}>
+                    {plan.summary.warningsCount} notice{plan.summary.warningsCount === 1 ? '' : 's'}
+                  </div>
+                  <div className="text-3xs text-slate-500">Unlisted items stay untouched</div>
+                </div>
+              </div>
+
+              {/* Preview Tabs */}
+              <div className="flex items-center gap-1.5 border-b border-slate-200 dark:border-slate-800 pb-2">
+                <button
+                  type="button"
+                  onClick={() => setPreviewSection('recipes')}
+                  className={`px-3 py-1.5 rounded-xl text-xs font-bold cursor-pointer flex items-center gap-1.5 ${
+                    previewSection === 'recipes'
+                      ? 'bg-indigo-600 text-white'
+                      : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
+                  }`}
+                >
+                  <BookOpen className="w-3.5 h-3.5" />
+                  <span>Recipes ({plan.recipeActions.length})</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setPreviewSection('stocks')}
+                  className={`px-3 py-1.5 rounded-xl text-xs font-bold cursor-pointer flex items-center gap-1.5 ${
+                    previewSection === 'stocks'
+                      ? 'bg-indigo-600 text-white'
+                      : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
+                  }`}
+                >
+                  <Boxes className="w-3.5 h-3.5" />
+                  <span>Stocks ({plan.stockActions.length + plan.autoCreatedStocks.length})</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setPreviewSection('menu')}
+                  className={`px-3 py-1.5 rounded-xl text-xs font-bold cursor-pointer flex items-center gap-1.5 ${
+                    previewSection === 'menu'
+                      ? 'bg-indigo-600 text-white'
+                      : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
+                  }`}
+                >
+                  <UtensilsCrossed className="w-3.5 h-3.5" />
+                  <span>Menu Items ({plan.menuActions.length})</span>
+                </button>
+              </div>
+
+              {/* Preview Table */}
+              <div className="border border-slate-200 dark:border-slate-800 rounded-2xl overflow-hidden max-h-64 overflow-y-auto">
+                {previewSection === 'recipes' && (
+                  <table className="w-full text-left text-xs">
+                    <thead className="bg-slate-50 dark:bg-slate-800/80 text-3xs uppercase font-bold text-slate-500 sticky top-0">
+                      <tr>
+                        <th className="p-2.5">Status</th>
+                        <th className="p-2.5">Dish</th>
+                        <th className="p-2.5">Ingredients</th>
+                        <th className="p-2.5 text-right">Est. Food Cost</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                      {plan.recipeActions.length === 0 ? (
+                        <tr>
+                          <td colSpan={4} className="p-6 text-center text-slate-400">No recipe rows in uploaded file.</td>
+                        </tr>
+                      ) : plan.recipeActions.map((r, i) => (
+                        <tr key={i}>
+                          <td className="p-2.5">
+                            <span className={`px-2 py-0.5 rounded-md text-3xs font-black uppercase ${
+                              r.action === 'update'
+                                ? 'bg-blue-100 text-blue-700 dark:bg-blue-950 dark:text-blue-300'
+                                : r.action === 'warning'
+                                ? 'bg-amber-100 text-amber-800 dark:bg-amber-950 dark:text-amber-300'
+                                : 'bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-400'
+                            }`}>
+                              {r.action}
+                            </span>
+                          </td>
+                          <td className="p-2.5 font-bold text-slate-900 dark:text-slate-100">
+                            <div>{r.dishName}</div>
+                            {r.warnings.length > 0 && (
+                              <div className="text-3xs text-amber-600 font-normal">{r.warnings.join(' ')}</div>
+                            )}
+                          </td>
+                          <td className="p-2.5 text-2xs text-slate-600 dark:text-slate-300">
+                            {r.nextIngredients.length > 0
+                              ? r.nextIngredients.map(ing => `${ing.ingredientName} (${ing.quantityRequired} ${ing.unit})`).join(', ')
+                              : '—'}
+                            {r.autoCreatedIngredientNames.length > 0 && (
+                              <div className="text-3xs text-emerald-600 font-semibold">
+                                + Auto-create stock: {r.autoCreatedIngredientNames.join(', ')}
+                              </div>
+                            )}
+                          </td>
+                          <td className="p-2.5 text-right font-mono font-bold">
+                            {r.nextTotalCost > 0 ? formatNPR(r.nextTotalCost) : '—'}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                )}
+
+                {previewSection === 'stocks' && (
+                  <table className="w-full text-left text-xs">
+                    <thead className="bg-slate-50 dark:bg-slate-800/80 text-3xs uppercase font-bold text-slate-500 sticky top-0">
+                      <tr>
+                        <th className="p-2.5">Action</th>
+                        <th className="p-2.5">Ingredient Name</th>
+                        <th className="p-2.5">Unit &amp; Cost</th>
+                        <th className="p-2.5">Changes</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                      {plan.stockActions.length === 0 && plan.autoCreatedStocks.length === 0 ? (
+                        <tr>
+                          <td colSpan={4} className="p-6 text-center text-slate-400">No stock rows in uploaded file.</td>
+                        </tr>
+                      ) : (
+                        <>
+                          {plan.stockActions.map((s, i) => (
+                            <tr key={i}>
+                              <td className="p-2.5">
+                                <span className={`px-2 py-0.5 rounded-md text-3xs font-black uppercase ${
+                                  s.action === 'create'
+                                    ? 'bg-emerald-100 text-emerald-700 dark:bg-emerald-950 dark:text-emerald-300'
+                                    : s.action === 'update'
+                                    ? 'bg-blue-100 text-blue-700 dark:bg-blue-950 dark:text-blue-300'
+                                    : 'bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-400'
+                                }`}>
+                                  {s.action}
+                                </span>
+                              </td>
+                              <td className="p-2.5 font-bold text-slate-900 dark:text-slate-100">{s.row.name}</td>
+                              <td className="p-2.5 font-mono text-2xs">{s.row.unit} • {formatNPR(s.row.costPrice)}</td>
+                              <td className="p-2.5 text-2xs text-slate-500">{s.changedFields.join(', ') || 'No changes'}</td>
+                            </tr>
+                          ))}
+                          {plan.autoCreatedStocks.map((autoS, idx) => (
+                            <tr key={`auto-${idx}`}>
+                              <td className="p-2.5">
+                                <span className="px-2 py-0.5 rounded-md text-3xs font-black uppercase bg-emerald-100 text-emerald-700">
+                                  AUTO-NEW
+                                </span>
+                              </td>
+                              <td className="p-2.5 font-bold text-slate-900 dark:text-slate-100">{autoS.name}</td>
+                              <td className="p-2.5 font-mono text-2xs">{autoS.unit} • {formatNPR(autoS.costPrice)}</td>
+                              <td className="p-2.5 text-2xs text-emerald-600">Auto-created from Recipes_BOM</td>
+                            </tr>
+                          ))}
+                        </>
+                      )}
+                    </tbody>
+                  </table>
+                )}
+
+                {previewSection === 'menu' && (
+                  <table className="w-full text-left text-xs">
+                    <thead className="bg-slate-50 dark:bg-slate-800/80 text-3xs uppercase font-bold text-slate-500 sticky top-0">
+                      <tr>
+                        <th className="p-2.5">Action</th>
+                        <th className="p-2.5">Dish Name</th>
+                        <th className="p-2.5">Dept / Category</th>
+                        <th className="p-2.5 text-right">Price</th>
+                        <th className="p-2.5">Changes</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                      {plan.menuActions.length === 0 ? (
+                        <tr>
+                          <td colSpan={5} className="p-6 text-center text-slate-400">No menu item rows in uploaded file.</td>
+                        </tr>
+                      ) : plan.menuActions.map((m, i) => (
+                        <tr key={i}>
+                          <td className="p-2.5">
+                            <span className={`px-2 py-0.5 rounded-md text-3xs font-black uppercase ${
+                              m.action === 'create'
+                                ? 'bg-emerald-100 text-emerald-700 dark:bg-emerald-950 dark:text-emerald-300'
+                                : m.action === 'update'
+                                ? 'bg-blue-100 text-blue-700 dark:bg-blue-950 dark:text-blue-300'
+                                : 'bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-400'
+                            }`}>
+                              {m.action}
+                            </span>
+                          </td>
+                          <td className="p-2.5 font-bold text-slate-900 dark:text-slate-100">{m.row.name}</td>
+                          <td className="p-2.5 text-2xs">{m.row.department} › {m.row.category}</td>
+                          <td className="p-2.5 text-right font-mono font-bold">{formatNPR(m.row.price)}</td>
+                          <td className="p-2.5 text-2xs text-slate-500">{m.changedFields.join(', ') || 'No changes'}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                )}
+              </div>
+            </div>
+          )}
+        </div>
+
+        {/* Footer */}
+        <div className="p-4 border-t border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-900 flex items-center justify-between gap-3 shrink-0">
+          <div className="text-3xs text-slate-500">
+            {parsedWorkbook
+              ? hasApplicableChanges
+                ? 'Ready to apply non-destructive sync.'
+                : 'No new or changed items detected.'
+              : 'Upload a file above to preview changes safely.'}
+          </div>
+          <div className="flex items-center gap-2">
+            <Button variant="secondary" size="sm" onClick={onClose} disabled={isApplying}>
+              Close
+            </Button>
+            {parsedWorkbook && (
+              <Button
+                variant="primary-arrow"
+                size="sm"
+                disabled={!hasApplicableChanges || isApplying}
+                onClick={() => void handleApplySync()}
+                icon={isApplying ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <RefreshCw className="w-3.5 h-3.5" />}
+              >
+                {isApplying ? 'Applying Safe Sync...' : 'Apply Safe Sync'}
+              </Button>
+            )}
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+};

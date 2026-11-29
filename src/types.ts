@@ -107,6 +107,8 @@ export interface Product {
   // Pricing (all in NPR)
   costPrice: number; // Landed / Average Cost
   retailPrice: number; // MRP / Standard counter rate
+  previousPrice?: number; // Previous selling price before last revision
+  targetFoodCostPercent?: number; // Target recipe food cost % (e.g., 20 or 32)
   wholesalePrice: number; // Bulk contractor rate
   dealerPrice?: number;
   minSellingPrice?: number;
@@ -139,6 +141,7 @@ export interface Product {
   tileColor?: string; // e.g. "#2563eb"
   customAddons?: { id?: string; name: string; price: number }[];
   recipeIngredients?: RecipeIngredient[];
+  portionRecipes?: { id: string; portionName: string; price?: number; ingredients: RecipeIngredient[] }[];
   linkedRecipeId?: string; // Reference to KitchenMasterRecipe ID
   linkedRecipeName?: string;
   modifiers?: MenuItemModifier[];
@@ -612,9 +615,10 @@ export interface RecipeIngredient {
   ingredientId: string; // Reference to StockItem.id (raw stock item)
   ingredientName: string;
   category?: string; // Ingredient category
-  quantityRequired: number; // In ingredient's base unit
-  unit: string; // e.g. "g", "ml", "pcs", "kg"
-  costPerUnit: number;
+  quantityRequired: number; // In recipe `unit`
+  unit: string; // e.g. "g", "ml", "pcs", "kg", "L"
+  stockUnit?: string; // Base tracking unit of linked StockItem (used for kg<->g / L<->ml deduction conversion)
+  costPerUnit: number; // Cost per 1 recipe `unit`
   totalCost: number;
   currentStock?: number;
   trackStock?: boolean;
