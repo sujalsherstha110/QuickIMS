@@ -1,4 +1,4 @@
-import React, { useState, useMemo, useRef } from 'react';
+import React, { useState, useMemo, useRef, useEffect } from 'react';
 import {
   X, Download, Upload, FileSpreadsheet, CheckCircle2, AlertTriangle,
   Boxes, BookOpen, UtensilsCrossed, ShieldCheck, Loader2, RefreshCw, Sparkles
@@ -57,6 +57,10 @@ export const BulkDataSyncModal: React.FC<BulkDataSyncModalProps> = ({
     initialFocus === 'stocks' ? 'stocks' : 'recipes'
   );
 
+  const [selectedRecipeKeys, setSelectedRecipeKeys] = useState<Set<string>>(new Set());
+  const [selectedStockKeys, setSelectedStockKeys] = useState<Set<string>>(new Set());
+  const [selectedMenuKeys, setSelectedMenuKeys] = useState<Set<string>>(new Set());
+
   const fallbackKind: 'menu' | 'stock' | 'recipe' =
     initialFocus === 'stocks' ? 'stock' : initialFocus === 'recipes' ? 'recipe' : 'menu';
 
@@ -80,6 +84,180 @@ export const BulkDataSyncModal: React.FC<BulkDataSyncModalProps> = ({
     autoCreateMissingIngredients,
     includeMenuUpdates
   ]);
+
+  // Reset selections to all actionable rows whenever a new plan is generated
+  useEffect(() => {
+    if (!plan) {
+      setSelectedRecipeKeys(new Set());
+      setSelectedStockKeys(new Set());
+      setSelectedMenuKeys(new Set());
+      return;
+    }
+
+    const rKeys = new Set<string>();
+    plan.recipeActions.forEach(r => {
+      if (r.action === 'update' && r.nextIngredients.length > 0) {
+        rKeys.add(r.dishId);
+      }
+    });
+
+    const sKeys = new Set<string>();
+    plan.stockActions.forEach((s, idx) => {
+      if (s.action === 'create' || s.action === 'update') {
+        sKeys.add(`stock-${idx}`);
+      }
+    });
+    plan.autoCreatedStocks.forEach((_, idx) => {
+      sKeys.add(`auto-${idx}`);
+    });
+
+    const mKeys = new Set<string>();
+    plan.menuActions.forEach((m, idx) => {
+      if (m.action === 'create' || m.action === 'update') {
+        mKeys.add(`menu-${idx}`);
+      }
+    });
+
+    setSelectedRecipeKeys(rKeys);
+    setSelectedStockKeys(sKeys);
+    setSelectedMenuKeys(mKeys);
+  }, [plan]);
+
+  // Helper selections & cross-link consistency (new dishes checked in Recipes stay synced with new Menu items)
+  const menuKeyByNewDishId = useMemo(() => {
+    const map = new Map<string, string>();
+    plan?.menuActions.forEach((m, idx) => {
+      const pid = (m.payload as any)?.id;
+      if (m.action === 'create' && pid) {
+        map.set(pid, `menu-${idx}`);
+      }
+    });
+    return map;
+  }, [plan]);
+
+  const toggleRecipeSelection = (dishId: string, isNewDish?: boolean) => {
+    setSelectedRecipeKeys(prev => {
+      const next = new Set(prev);
+      const willSelect = !next.has(dishId);
+      if (willSelect) next.add(dishId);
+      else next.delete(dishId);
+
+      if (willSelect && isNewDish) {
+        const linkedMenuKey = menuKeyByNewDishId.get(dishId);
+        if (linkedMenuKey) {
+          setSelectedMenuKeys(mPrev => new Set(mPrev).add(linkedMenuKey));
+        }
+      }
+      return next;
+    });
+  };
+
+  const toggleMenuSelection = (menuKey: string, action: 'create' | 'update' | 'unchanged', newPayloadId?: string) => {
+    setSelectedMenuKeys(prev => {
+      const next = new Set(prev);
+      const willSelect = !next.has(menuKey);
+      if (willSelect) next.add(menuKey);
+      else next.delete(menuKey);
+
+      if (!willSelect && action === 'create' && newPayloadId) {
+        setSelectedRecipeKeys(rPrev => {
+          if (!rPrev.has(newPayloadId)) return rPrev;
+          const rNext = new Set(rPrev);
+          rNext.delete(newPayloadId);
+          return rNext;
+        });
+      }
+      return next;
+    });
+  };
+
+  const toggleStockSelection = (key: string) => {
+    setSelectedStockKeys(prev => {
+      const next = new Set(prev);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
+      return next;
+    });
+  };
+
+  const selectionStats = useMemo(() => {
+    if (!plan) {
+      return {
+        selectedMenuCreate: 0,
+        selectedMenuUpdate: 0,
+        actionableMenuCount: 0,
+        selectedStockCreate: 0,
+        selectedStockUpdate: 0,
+        selectedAutoCreate: 0,
+        actionableStockCount: 0,
+        selectedRecipeUpdate: 0,
+        actionableRecipeCount: 0,
+        totalSelected: 0
+      };
+    }
+
+    let selectedMenuCreate = 0;
+    let selectedMenuUpdate = 0;
+    let actionableMenuCount = 0;
+    plan.menuActions.forEach((m, idx) => {
+      if (m.action === 'create' || m.action === 'update') {
+        actionableMenuCount++;
+        if (selectedMenuKeys.has(`menu-${idx}`)) {
+          if (m.action === 'create') selectedMenuCreate++;
+          else selectedMenuUpdate++;
+        }
+      }
+    });
+
+    let selectedStockCreate = 0;
+    let selectedStockUpdate = 0;
+    let actionableStockCount = 0;
+    plan.stockActions.forEach((s, idx) => {
+      if (s.action === 'create' || s.action === 'update') {
+        actionableStockCount++;
+        if (selectedStockKeys.has(`stock-${idx}`)) {
+          if (s.action === 'create') selectedStockCreate++;
+          else selectedStockUpdate++;
+        }
+      }
+    });
+
+    let selectedAutoCreate = 0;
+    plan.autoCreatedStocks.forEach((_, idx) => {
+      actionableStockCount++;
+      if (selectedStockKeys.has(`auto-${idx}`)) selectedAutoCreate++;
+    });
+
+    let selectedRecipeUpdate = 0;
+    let actionableRecipeCount = 0;
+    plan.recipeActions.forEach(r => {
+      if (r.action === 'update' && r.nextIngredients.length > 0) {
+        actionableRecipeCount++;
+        if (selectedRecipeKeys.has(r.dishId)) selectedRecipeUpdate++;
+      }
+    });
+
+    const totalSelected =
+      selectedMenuCreate +
+      selectedMenuUpdate +
+      selectedStockCreate +
+      selectedStockUpdate +
+      selectedAutoCreate +
+      selectedRecipeUpdate;
+
+    return {
+      selectedMenuCreate,
+      selectedMenuUpdate,
+      actionableMenuCount,
+      selectedStockCreate,
+      selectedStockUpdate,
+      selectedAutoCreate,
+      actionableStockCount,
+      selectedRecipeUpdate,
+      actionableRecipeCount,
+      totalSelected
+    };
+  }, [plan, selectedMenuKeys, selectedStockKeys, selectedRecipeKeys]);
 
   if (!isOpen) return null;
 
@@ -122,13 +300,20 @@ export const BulkDataSyncModal: React.FC<BulkDataSyncModalProps> = ({
     setFeedback(null);
 
     try {
-      // 1. Apply Menu Upserts (new + non-destructive merge updates)
-      const menuCreates = plan.menuActions
+      // 1. Apply Selected Menu Upserts (new + non-destructive merge updates)
+      const selectedMenuActs = plan.menuActions.filter(
+        (a, idx) => (a.action === 'create' || a.action === 'update') && selectedMenuKeys.has(`menu-${idx}`)
+      );
+      const menuCreates = selectedMenuActs
         .filter(a => a.action === 'create' && a.payload)
         .map(a => a.payload!);
-      const menuUpdates = plan.menuActions
+      const menuUpdates = selectedMenuActs
         .filter(a => a.action === 'update' && a.existingProduct && a.updatePatch)
         .map(a => ({ id: a.existingProduct!.id, updates: a.updatePatch! }));
+
+      const selectedNewMenuIds = new Set(
+        menuCreates.map(p => (p as any).id).filter(Boolean) as string[]
+      );
 
       if (menuCreates.length > 0) {
         await addProductsBatch(menuCreates);
@@ -137,8 +322,8 @@ export const BulkDataSyncModal: React.FC<BulkDataSyncModalProps> = ({
         await updateProductsBatch(menuUpdates);
       }
 
-      // Sync hierarchy if new menu departments/categories were introduced
-      if ((menuCreates.length > 0 || menuUpdates.length > 0) && menuHierarchy && updateMenuHierarchy) {
+      // Sync hierarchy ONLY for selected menu departments/categories
+      if (selectedMenuActs.length > 0 && menuHierarchy && updateMenuHierarchy) {
         const nextDepts = [...(menuHierarchy.departments || ['Food', 'Drink'])];
         const nextCats: Record<string, string[]> = { ...(menuHierarchy.categories || {}) };
         const nextSubs: Record<string, string[]> = { ...(menuHierarchy.subCategories || {}) };
@@ -146,7 +331,7 @@ export const BulkDataSyncModal: React.FC<BulkDataSyncModalProps> = ({
         const nextColors: Record<string, string> = { ...(menuHierarchy.categoryColors || {}) };
         let hierarchyChanged = false;
 
-        plan.menuActions.forEach(act => {
+        selectedMenuActs.forEach(act => {
           const r = act.row;
           if (!nextDepts.includes(r.department)) {
             nextDepts.push(r.department);
@@ -191,13 +376,15 @@ export const BulkDataSyncModal: React.FC<BulkDataSyncModalProps> = ({
         }
       }
 
-      // 2. Apply Stock / Ingredient Upserts + Auto-Created Ingredients
+      // 2. Apply Selected Stock / Ingredient Upserts + Selected Auto-Created Ingredients
       const stockCreates = [
-        ...plan.stockActions.filter(a => a.action === 'create' && a.payload).map(a => a.payload!),
-        ...plan.autoCreatedStocks
+        ...plan.stockActions
+          .filter((a, idx) => a.action === 'create' && a.payload && selectedStockKeys.has(`stock-${idx}`))
+          .map(a => a.payload!),
+        ...plan.autoCreatedStocks.filter((_, idx) => selectedStockKeys.has(`auto-${idx}`))
       ];
       const stockUpdates = plan.stockActions
-        .filter(a => a.action === 'update' && a.existingStock && a.updatePatch)
+        .filter((a, idx) => a.action === 'update' && a.existingStock && a.updatePatch && selectedStockKeys.has(`stock-${idx}`))
         .map(a => ({
           id: a.existingStock!.id,
           updates: a.updatePatch!,
@@ -211,9 +398,15 @@ export const BulkDataSyncModal: React.FC<BulkDataSyncModalProps> = ({
         await updateStockItemsBatch(stockUpdates);
       }
 
-      // 3. Apply Recipe BOM Updates on Listed Dishes ONLY
+      // 3. Apply Selected Recipe BOM Updates on Listed Dishes ONLY
       const recipeUpdates = plan.recipeActions
-        .filter(r => r.action === 'update' && r.nextIngredients.length > 0)
+        .filter(
+          r =>
+            r.action === 'update' &&
+            r.nextIngredients.length > 0 &&
+            selectedRecipeKeys.has(r.dishId) &&
+            (!r.isNewDishFromFile || selectedNewMenuIds.has(r.dishId))
+        )
         .map(r => ({
           id: r.dishId,
           updates: {
@@ -240,8 +433,8 @@ export const BulkDataSyncModal: React.FC<BulkDataSyncModalProps> = ({
       setFeedback({
         type: 'success',
         message: parts.length > 0
-          ? `Safe sync completed: ${parts.join(' • ')}. All existing untouched items & live links were preserved.`
-          : 'Everything already matches your live records—no changes were needed.'
+          ? `Safe sync completed: ${parts.join(' • ')}. All unselected & existing untouched items were preserved.`
+          : 'No selected changes were applied.'
       });
       setParsedWorkbook(null);
     } catch (err: any) {
@@ -254,16 +447,7 @@ export const BulkDataSyncModal: React.FC<BulkDataSyncModalProps> = ({
     }
   };
 
-  const hasApplicableChanges = Boolean(
-    plan && (
-      plan.summary.menuCreate > 0 ||
-      plan.summary.menuUpdate > 0 ||
-      plan.summary.stockCreate > 0 ||
-      plan.summary.stockUpdate > 0 ||
-      plan.summary.autoCreateIngredients > 0 ||
-      plan.summary.recipeDishesUpdated > 0
-    )
-  );
+  const hasApplicableChanges = selectionStats.totalSelected > 0;
 
   return (
     <div className="fixed inset-0 z-50 bg-slate-950/65 backdrop-blur-xs flex items-center justify-center p-3 sm:p-4 overflow-y-auto">
@@ -537,7 +721,7 @@ export const BulkDataSyncModal: React.FC<BulkDataSyncModalProps> = ({
                 <div className="p-3 rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900">
                   <div className="text-3xs font-bold text-slate-400 uppercase">Recipes BOM</div>
                   <div className="text-sm font-black text-blue-600 mt-0.5">
-                    {plan.summary.recipeDishesUpdated} dishes to update
+                    {selectionStats.selectedRecipeUpdate} / {selectionStats.actionableRecipeCount} selected
                   </div>
                   <div className="text-3xs text-slate-500">{plan.summary.recipeDishesUnchanged} unchanged</div>
                 </div>
@@ -545,7 +729,7 @@ export const BulkDataSyncModal: React.FC<BulkDataSyncModalProps> = ({
                 <div className="p-3 rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900">
                   <div className="text-3xs font-bold text-slate-400 uppercase">Stock Ingredients</div>
                   <div className="text-sm font-black text-emerald-600 mt-0.5">
-                    +{plan.summary.stockCreate + plan.summary.autoCreateIngredients} new / ~{plan.summary.stockUpdate} upd
+                    +{selectionStats.selectedStockCreate + selectionStats.selectedAutoCreate} new / ~{selectionStats.selectedStockUpdate} upd
                   </div>
                   <div className="text-3xs text-slate-500">{plan.summary.stockUnchanged} unchanged</div>
                 </div>
@@ -553,7 +737,7 @@ export const BulkDataSyncModal: React.FC<BulkDataSyncModalProps> = ({
                 <div className="p-3 rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900">
                   <div className="text-3xs font-bold text-slate-400 uppercase">Menu Items</div>
                   <div className="text-sm font-black text-indigo-600 mt-0.5">
-                    +{plan.summary.menuCreate} new / ~{plan.summary.menuUpdate} upd
+                    +{selectionStats.selectedMenuCreate} new / ~{selectionStats.selectedMenuUpdate} upd
                   </div>
                   <div className="text-3xs text-slate-500">{plan.summary.menuUnchanged} unchanged</div>
                 </div>
@@ -563,56 +747,288 @@ export const BulkDataSyncModal: React.FC<BulkDataSyncModalProps> = ({
                   <div className={`text-sm font-black mt-0.5 ${plan.summary.warningsCount > 0 ? 'text-amber-600' : 'text-emerald-600'}`}>
                     {plan.summary.warningsCount} notice{plan.summary.warningsCount === 1 ? '' : 's'}
                   </div>
-                  <div className="text-3xs text-slate-500">Unlisted items stay untouched</div>
+                  <div className="text-3xs text-slate-500">Unchecked &amp; unlisted stay safe</div>
                 </div>
               </div>
 
-              {/* Preview Tabs */}
-              <div className="flex items-center gap-1.5 border-b border-slate-200 dark:border-slate-800 pb-2">
-                <button
-                  type="button"
-                  onClick={() => setPreviewSection('recipes')}
-                  className={`px-3 py-1.5 rounded-xl text-xs font-bold cursor-pointer flex items-center gap-1.5 ${
-                    previewSection === 'recipes'
-                      ? 'bg-indigo-600 text-white'
-                      : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
-                  }`}
-                >
-                  <BookOpen className="w-3.5 h-3.5" />
-                  <span>Recipes ({plan.recipeActions.length})</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setPreviewSection('stocks')}
-                  className={`px-3 py-1.5 rounded-xl text-xs font-bold cursor-pointer flex items-center gap-1.5 ${
-                    previewSection === 'stocks'
-                      ? 'bg-indigo-600 text-white'
-                      : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
-                  }`}
-                >
-                  <Boxes className="w-3.5 h-3.5" />
-                  <span>Stocks ({plan.stockActions.length + plan.autoCreatedStocks.length})</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setPreviewSection('menu')}
-                  className={`px-3 py-1.5 rounded-xl text-xs font-bold cursor-pointer flex items-center gap-1.5 ${
-                    previewSection === 'menu'
-                      ? 'bg-indigo-600 text-white'
-                      : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
-                  }`}
-                >
-                  <UtensilsCrossed className="w-3.5 h-3.5" />
-                  <span>Menu Items ({plan.menuActions.length})</span>
-                </button>
+              {/* Preview Tabs + Bulk Selection Controls */}
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 dark:border-slate-800 pb-2">
+                <div className="flex items-center gap-1.5 flex-wrap">
+                  <button
+                    type="button"
+                    onClick={() => setPreviewSection('recipes')}
+                    className={`px-3 py-1.5 rounded-xl text-xs font-bold cursor-pointer flex items-center gap-1.5 ${
+                      previewSection === 'recipes'
+                        ? 'bg-indigo-600 text-white'
+                        : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
+                    }`}
+                  >
+                    <BookOpen className="w-3.5 h-3.5" />
+                    <span>Recipes ({selectionStats.selectedRecipeUpdate}/{plan.recipeActions.length})</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setPreviewSection('stocks')}
+                    className={`px-3 py-1.5 rounded-xl text-xs font-bold cursor-pointer flex items-center gap-1.5 ${
+                      previewSection === 'stocks'
+                        ? 'bg-indigo-600 text-white'
+                        : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
+                    }`}
+                  >
+                    <Boxes className="w-3.5 h-3.5" />
+                    <span>
+                      Stocks ({selectionStats.selectedStockCreate + selectionStats.selectedStockUpdate + selectionStats.selectedAutoCreate}/{plan.stockActions.length + plan.autoCreatedStocks.length})
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setPreviewSection('menu')}
+                    className={`px-3 py-1.5 rounded-xl text-xs font-bold cursor-pointer flex items-center gap-1.5 ${
+                      previewSection === 'menu'
+                        ? 'bg-indigo-600 text-white'
+                        : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
+                    }`}
+                  >
+                    <UtensilsCrossed className="w-3.5 h-3.5" />
+                    <span>Menu Items ({selectionStats.selectedMenuCreate + selectionStats.selectedMenuUpdate}/{plan.menuActions.length})</span>
+                  </button>
+                </div>
+
+                {/* Per-Tab Quick Bulk Select Actions */}
+                <div className="flex items-center gap-1.5 flex-wrap text-3xs">
+                  {previewSection === 'recipes' && selectionStats.actionableRecipeCount > 0 && (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const all = new Set<string>();
+                          const addMenuKeys: string[] = [];
+                          plan.recipeActions.forEach(r => {
+                            if (r.action === 'update' && r.nextIngredients.length > 0) {
+                              all.add(r.dishId);
+                              if (r.isNewDishFromFile) {
+                                const mk = menuKeyByNewDishId.get(r.dishId);
+                                if (mk) addMenuKeys.push(mk);
+                              }
+                            }
+                          });
+                          setSelectedRecipeKeys(all);
+                          if (addMenuKeys.length > 0) {
+                            setSelectedMenuKeys(prev => {
+                              const next = new Set(prev);
+                              addMenuKeys.forEach(k => next.add(k));
+                              return next;
+                            });
+                          }
+                        }}
+                        className="px-2 py-1 rounded-lg bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-800 font-bold hover:bg-indigo-100 cursor-pointer"
+                      >
+                        Select All ({selectionStats.actionableRecipeCount})
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setSelectedRecipeKeys(new Set())}
+                        className="px-2 py-1 rounded-lg bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 border border-slate-200 dark:border-slate-700 font-bold hover:bg-slate-200 cursor-pointer"
+                      >
+                        Deselect All
+                      </button>
+                    </>
+                  )}
+
+                  {previewSection === 'stocks' && selectionStats.actionableStockCount > 0 && (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const all = new Set<string>();
+                          plan.stockActions.forEach((s, idx) => {
+                            if (s.action === 'create' || s.action === 'update') all.add(`stock-${idx}`);
+                          });
+                          plan.autoCreatedStocks.forEach((_, idx) => all.add(`auto-${idx}`));
+                          setSelectedStockKeys(all);
+                        }}
+                        className="px-2 py-1 rounded-lg bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-800 font-bold hover:bg-indigo-100 cursor-pointer"
+                      >
+                        Select All ({selectionStats.actionableStockCount})
+                      </button>
+                      {plan.summary.stockCreate + plan.summary.autoCreateIngredients > 0 && plan.summary.stockUpdate > 0 && (
+                        <>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const onlyNew = new Set<string>();
+                              plan.stockActions.forEach((s, idx) => {
+                                if (s.action === 'create') onlyNew.add(`stock-${idx}`);
+                              });
+                              plan.autoCreatedStocks.forEach((_, idx) => onlyNew.add(`auto-${idx}`));
+                              setSelectedStockKeys(onlyNew);
+                            }}
+                            className="px-2 py-1 rounded-lg bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800 font-bold hover:bg-emerald-100 cursor-pointer"
+                          >
+                            Only New ({plan.summary.stockCreate + plan.summary.autoCreateIngredients})
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const onlyUpd = new Set<string>();
+                              plan.stockActions.forEach((s, idx) => {
+                                if (s.action === 'update') onlyUpd.add(`stock-${idx}`);
+                              });
+                              setSelectedStockKeys(onlyUpd);
+                            }}
+                            className="px-2 py-1 rounded-lg bg-blue-50 dark:bg-blue-950/60 text-blue-700 dark:text-blue-300 border border-blue-200 dark:border-blue-800 font-bold hover:bg-blue-100 cursor-pointer"
+                          >
+                            Only Updates ({plan.summary.stockUpdate})
+                          </button>
+                        </>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => setSelectedStockKeys(new Set())}
+                        className="px-2 py-1 rounded-lg bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 border border-slate-200 dark:border-slate-700 font-bold hover:bg-slate-200 cursor-pointer"
+                      >
+                        Deselect All
+                      </button>
+                    </>
+                  )}
+
+                  {previewSection === 'menu' && selectionStats.actionableMenuCount > 0 && (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const all = new Set<string>();
+                          plan.menuActions.forEach((m, idx) => {
+                            if (m.action === 'create' || m.action === 'update') all.add(`menu-${idx}`);
+                          });
+                          setSelectedMenuKeys(all);
+                        }}
+                        className="px-2 py-1 rounded-lg bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-800 font-bold hover:bg-indigo-100 cursor-pointer"
+                      >
+                        Select All ({selectionStats.actionableMenuCount})
+                      </button>
+                      {plan.summary.menuCreate > 0 && plan.summary.menuUpdate > 0 && (
+                        <>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const onlyNew = new Set<string>();
+                              const droppedNewDishIds = new Set<string>();
+                              plan.menuActions.forEach((m, idx) => {
+                                if (m.action === 'create') onlyNew.add(`menu-${idx}`);
+                                if (m.action !== 'create' && (m.payload as any)?.id) {
+                                  droppedNewDishIds.add((m.payload as any).id);
+                                }
+                              });
+                              setSelectedMenuKeys(onlyNew);
+                              if (droppedNewDishIds.size > 0) {
+                                setSelectedRecipeKeys(prev => {
+                                  const next = new Set(prev);
+                                  droppedNewDishIds.forEach(id => next.delete(id));
+                                  return next;
+                                });
+                              }
+                            }}
+                            className="px-2 py-1 rounded-lg bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800 font-bold hover:bg-emerald-100 cursor-pointer"
+                          >
+                            Only New ({plan.summary.menuCreate})
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const onlyUpd = new Set<string>();
+                              const droppedNewDishIds = new Set<string>();
+                              plan.menuActions.forEach((m, idx) => {
+                                if (m.action === 'update') onlyUpd.add(`menu-${idx}`);
+                                if (m.action === 'create' && (m.payload as any)?.id) {
+                                  droppedNewDishIds.add((m.payload as any).id);
+                                }
+                              });
+                              setSelectedMenuKeys(onlyUpd);
+                              if (droppedNewDishIds.size > 0) {
+                                setSelectedRecipeKeys(prev => {
+                                  const next = new Set(prev);
+                                  droppedNewDishIds.forEach(id => next.delete(id));
+                                  return next;
+                                });
+                              }
+                            }}
+                            className="px-2 py-1 rounded-lg bg-blue-50 dark:bg-blue-950/60 text-blue-700 dark:text-blue-300 border border-blue-200 dark:border-blue-800 font-bold hover:bg-blue-100 cursor-pointer"
+                          >
+                            Only Updates ({plan.summary.menuUpdate})
+                          </button>
+                        </>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const droppedNewDishIds = new Set<string>();
+                          plan.menuActions.forEach(m => {
+                            if (m.action === 'create' && (m.payload as any)?.id) {
+                              droppedNewDishIds.add((m.payload as any).id);
+                            }
+                          });
+                          setSelectedMenuKeys(new Set());
+                          if (droppedNewDishIds.size > 0) {
+                            setSelectedRecipeKeys(prev => {
+                              const next = new Set(prev);
+                              droppedNewDishIds.forEach(id => next.delete(id));
+                              return next;
+                            });
+                          }
+                        }}
+                        className="px-2 py-1 rounded-lg bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 border border-slate-200 dark:border-slate-700 font-bold hover:bg-slate-200 cursor-pointer"
+                      >
+                        Deselect All
+                      </button>
+                    </>
+                  )}
+                </div>
               </div>
 
               {/* Preview Table */}
               <div className="border border-slate-200 dark:border-slate-800 rounded-2xl overflow-hidden max-h-64 overflow-y-auto">
                 {previewSection === 'recipes' && (
                   <table className="w-full text-left text-xs">
-                    <thead className="bg-slate-50 dark:bg-slate-800/80 text-3xs uppercase font-bold text-slate-500 sticky top-0">
+                    <thead className="bg-slate-50 dark:bg-slate-800/80 text-3xs uppercase font-bold text-slate-500 sticky top-0 z-10">
                       <tr>
+                        <th className="p-2.5 w-9 text-center">
+                          <input
+                            type="checkbox"
+                            disabled={selectionStats.actionableRecipeCount === 0}
+                            checked={
+                              selectionStats.actionableRecipeCount > 0 &&
+                              selectionStats.selectedRecipeUpdate === selectionStats.actionableRecipeCount
+                            }
+                            onChange={(e) => {
+                              if (e.target.checked) {
+                                const all = new Set<string>();
+                                const addMenuKeys: string[] = [];
+                                plan.recipeActions.forEach(r => {
+                                  if (r.action === 'update' && r.nextIngredients.length > 0) {
+                                    all.add(r.dishId);
+                                    if (r.isNewDishFromFile) {
+                                      const mk = menuKeyByNewDishId.get(r.dishId);
+                                      if (mk) addMenuKeys.push(mk);
+                                    }
+                                  }
+                                });
+                                setSelectedRecipeKeys(all);
+                                if (addMenuKeys.length > 0) {
+                                  setSelectedMenuKeys(prev => {
+                                    const next = new Set(prev);
+                                    addMenuKeys.forEach(k => next.add(k));
+                                    return next;
+                                  });
+                                }
+                              } else {
+                                setSelectedRecipeKeys(new Set());
+                              }
+                            }}
+                            title="Select / deselect all recipe updates"
+                            className="rounded accent-indigo-600 cursor-pointer"
+                          />
+                        </th>
                         <th className="p-2.5">Status</th>
                         <th className="p-2.5">Dish</th>
                         <th className="p-2.5">Ingredients</th>
@@ -622,50 +1038,90 @@ export const BulkDataSyncModal: React.FC<BulkDataSyncModalProps> = ({
                     <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
                       {plan.recipeActions.length === 0 ? (
                         <tr>
-                          <td colSpan={4} className="p-6 text-center text-slate-400">No recipe rows in uploaded file.</td>
+                          <td colSpan={5} className="p-6 text-center text-slate-400">No recipe rows in uploaded file.</td>
                         </tr>
-                      ) : plan.recipeActions.map((r, i) => (
-                        <tr key={i}>
-                          <td className="p-2.5">
-                            <span className={`px-2 py-0.5 rounded-md text-3xs font-black uppercase ${
-                              r.action === 'update'
-                                ? 'bg-blue-100 text-blue-700 dark:bg-blue-950 dark:text-blue-300'
-                                : r.action === 'warning'
-                                ? 'bg-amber-100 text-amber-800 dark:bg-amber-950 dark:text-amber-300'
-                                : 'bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-400'
-                            }`}>
-                              {r.action}
-                            </span>
-                          </td>
-                          <td className="p-2.5 font-bold text-slate-900 dark:text-slate-100">
-                            <div>{r.dishName}</div>
-                            {r.warnings.length > 0 && (
-                              <div className="text-3xs text-amber-600 font-normal">{r.warnings.join(' ')}</div>
-                            )}
-                          </td>
-                          <td className="p-2.5 text-2xs text-slate-600 dark:text-slate-300">
-                            {r.nextIngredients.length > 0
-                              ? r.nextIngredients.map(ing => `${ing.ingredientName} (${ing.quantityRequired} ${ing.unit})`).join(', ')
-                              : '—'}
-                            {r.autoCreatedIngredientNames.length > 0 && (
-                              <div className="text-3xs text-emerald-600 font-semibold">
-                                + Auto-create stock: {r.autoCreatedIngredientNames.join(', ')}
-                              </div>
-                            )}
-                          </td>
-                          <td className="p-2.5 text-right font-mono font-bold">
-                            {r.nextTotalCost > 0 ? formatNPR(r.nextTotalCost) : '—'}
-                          </td>
-                        </tr>
-                      ))}
+                      ) : plan.recipeActions.map((r, i) => {
+                        const isActionable = r.action === 'update' && r.nextIngredients.length > 0;
+                        const isChecked = isActionable && selectedRecipeKeys.has(r.dishId);
+                        return (
+                          <tr key={i} className={isActionable && !isChecked ? 'opacity-50 bg-slate-50/40 dark:bg-slate-900/30' : ''}>
+                            <td className="p-2.5 text-center">
+                              <input
+                                type="checkbox"
+                                disabled={!isActionable}
+                                checked={isChecked}
+                                onChange={() => toggleRecipeSelection(r.dishId, r.isNewDishFromFile)}
+                                title={isActionable ? 'Include this recipe update' : 'No changes to apply'}
+                                className={`rounded accent-indigo-600 ${isActionable ? 'cursor-pointer' : 'opacity-40 cursor-not-allowed'}`}
+                              />
+                            </td>
+                            <td className="p-2.5">
+                              <span className={`px-2 py-0.5 rounded-md text-3xs font-black uppercase ${
+                                isActionable && !isChecked
+                                  ? 'bg-slate-100 text-slate-500 dark:bg-slate-800 dark:text-slate-400'
+                                  : r.action === 'update'
+                                  ? 'bg-blue-100 text-blue-700 dark:bg-blue-950 dark:text-blue-300'
+                                  : r.action === 'warning'
+                                  ? 'bg-amber-100 text-amber-800 dark:bg-amber-950 dark:text-amber-300'
+                                  : 'bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-400'
+                              }`}>
+                                {isActionable && !isChecked ? 'SKIPPED' : r.action}
+                              </span>
+                            </td>
+                            <td className="p-2.5 font-bold text-slate-900 dark:text-slate-100">
+                              <div>{r.dishName}</div>
+                              {r.warnings.length > 0 && (
+                                <div className="text-3xs text-amber-600 font-normal">{r.warnings.join(' ')}</div>
+                              )}
+                            </td>
+                            <td className="p-2.5 text-2xs text-slate-600 dark:text-slate-300">
+                              {r.nextIngredients.length > 0
+                                ? r.nextIngredients.map(ing => `${ing.ingredientName} (${ing.quantityRequired} ${ing.unit})`).join(', ')
+                                : '—'}
+                              {r.autoCreatedIngredientNames.length > 0 && (
+                                <div className="text-3xs text-emerald-600 font-semibold">
+                                  + Auto-create stock: {r.autoCreatedIngredientNames.join(', ')}
+                                </div>
+                              )}
+                            </td>
+                            <td className="p-2.5 text-right font-mono font-bold">
+                              {r.nextTotalCost > 0 ? formatNPR(r.nextTotalCost) : '—'}
+                            </td>
+                          </tr>
+                        );
+                      })}
                     </tbody>
                   </table>
                 )}
 
                 {previewSection === 'stocks' && (
                   <table className="w-full text-left text-xs">
-                    <thead className="bg-slate-50 dark:bg-slate-800/80 text-3xs uppercase font-bold text-slate-500 sticky top-0">
+                    <thead className="bg-slate-50 dark:bg-slate-800/80 text-3xs uppercase font-bold text-slate-500 sticky top-0 z-10">
                       <tr>
+                        <th className="p-2.5 w-9 text-center">
+                          <input
+                            type="checkbox"
+                            disabled={selectionStats.actionableStockCount === 0}
+                            checked={
+                              selectionStats.actionableStockCount > 0 &&
+                              (selectionStats.selectedStockCreate + selectionStats.selectedStockUpdate + selectionStats.selectedAutoCreate) === selectionStats.actionableStockCount
+                            }
+                            onChange={(e) => {
+                              if (e.target.checked) {
+                                const all = new Set<string>();
+                                plan.stockActions.forEach((s, idx) => {
+                                  if (s.action === 'create' || s.action === 'update') all.add(`stock-${idx}`);
+                                });
+                                plan.autoCreatedStocks.forEach((_, idx) => all.add(`auto-${idx}`));
+                                setSelectedStockKeys(all);
+                              } else {
+                                setSelectedStockKeys(new Set());
+                              }
+                            }}
+                            title="Select / deselect all stock changes"
+                            className="rounded accent-indigo-600 cursor-pointer"
+                          />
+                        </th>
                         <th className="p-2.5">Action</th>
                         <th className="p-2.5">Ingredient Name</th>
                         <th className="p-2.5">Unit &amp; Cost</th>
@@ -675,40 +1131,74 @@ export const BulkDataSyncModal: React.FC<BulkDataSyncModalProps> = ({
                     <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
                       {plan.stockActions.length === 0 && plan.autoCreatedStocks.length === 0 ? (
                         <tr>
-                          <td colSpan={4} className="p-6 text-center text-slate-400">No stock rows in uploaded file.</td>
+                          <td colSpan={5} className="p-6 text-center text-slate-400">No stock rows in uploaded file.</td>
                         </tr>
                       ) : (
                         <>
-                          {plan.stockActions.map((s, i) => (
-                            <tr key={i}>
-                              <td className="p-2.5">
-                                <span className={`px-2 py-0.5 rounded-md text-3xs font-black uppercase ${
-                                  s.action === 'create'
-                                    ? 'bg-emerald-100 text-emerald-700 dark:bg-emerald-950 dark:text-emerald-300'
-                                    : s.action === 'update'
-                                    ? 'bg-blue-100 text-blue-700 dark:bg-blue-950 dark:text-blue-300'
-                                    : 'bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-400'
-                                }`}>
-                                  {s.action}
-                                </span>
-                              </td>
-                              <td className="p-2.5 font-bold text-slate-900 dark:text-slate-100">{s.row.name}</td>
-                              <td className="p-2.5 font-mono text-2xs">{s.row.unit} • {formatNPR(s.row.costPrice)}</td>
-                              <td className="p-2.5 text-2xs text-slate-500">{s.changedFields.join(', ') || 'No changes'}</td>
-                            </tr>
-                          ))}
-                          {plan.autoCreatedStocks.map((autoS, idx) => (
-                            <tr key={`auto-${idx}`}>
-                              <td className="p-2.5">
-                                <span className="px-2 py-0.5 rounded-md text-3xs font-black uppercase bg-emerald-100 text-emerald-700">
-                                  AUTO-NEW
-                                </span>
-                              </td>
-                              <td className="p-2.5 font-bold text-slate-900 dark:text-slate-100">{autoS.name}</td>
-                              <td className="p-2.5 font-mono text-2xs">{autoS.unit} • {formatNPR(autoS.costPrice)}</td>
-                              <td className="p-2.5 text-2xs text-emerald-600">Auto-created from Recipes_BOM</td>
-                            </tr>
-                          ))}
+                          {plan.stockActions.map((s, i) => {
+                            const key = `stock-${i}`;
+                            const isActionable = s.action === 'create' || s.action === 'update';
+                            const isChecked = isActionable && selectedStockKeys.has(key);
+                            return (
+                              <tr key={key} className={isActionable && !isChecked ? 'opacity-50 bg-slate-50/40 dark:bg-slate-900/30' : ''}>
+                                <td className="p-2.5 text-center">
+                                  <input
+                                    type="checkbox"
+                                    disabled={!isActionable}
+                                    checked={isChecked}
+                                    onChange={() => toggleStockSelection(key)}
+                                    title={isActionable ? 'Include this stock item' : 'No changes to apply'}
+                                    className={`rounded accent-indigo-600 ${isActionable ? 'cursor-pointer' : 'opacity-40 cursor-not-allowed'}`}
+                                  />
+                                </td>
+                                <td className="p-2.5">
+                                  <span className={`px-2 py-0.5 rounded-md text-3xs font-black uppercase ${
+                                    isActionable && !isChecked
+                                      ? 'bg-slate-100 text-slate-500 dark:bg-slate-800 dark:text-slate-400'
+                                      : s.action === 'create'
+                                      ? 'bg-emerald-100 text-emerald-700 dark:bg-emerald-950 dark:text-emerald-300'
+                                      : s.action === 'update'
+                                      ? 'bg-blue-100 text-blue-700 dark:bg-blue-950 dark:text-blue-300'
+                                      : 'bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-400'
+                                  }`}>
+                                    {isActionable && !isChecked ? 'SKIPPED' : s.action}
+                                  </span>
+                                </td>
+                                <td className="p-2.5 font-bold text-slate-900 dark:text-slate-100">{s.row.name}</td>
+                                <td className="p-2.5 font-mono text-2xs">{s.row.unit} • {formatNPR(s.row.costPrice)}</td>
+                                <td className="p-2.5 text-2xs text-slate-500">{s.changedFields.join(', ') || 'No changes'}</td>
+                              </tr>
+                            );
+                          })}
+                          {plan.autoCreatedStocks.map((autoS, idx) => {
+                            const key = `auto-${idx}`;
+                            const isChecked = selectedStockKeys.has(key);
+                            return (
+                              <tr key={key} className={!isChecked ? 'opacity-50 bg-slate-50/40 dark:bg-slate-900/30' : ''}>
+                                <td className="p-2.5 text-center">
+                                  <input
+                                    type="checkbox"
+                                    checked={isChecked}
+                                    onChange={() => toggleStockSelection(key)}
+                                    title="Include this new pantry stock item"
+                                    className="rounded accent-indigo-600 cursor-pointer"
+                                  />
+                                </td>
+                                <td className="p-2.5">
+                                  <span className={`px-2 py-0.5 rounded-md text-3xs font-black uppercase ${
+                                    isChecked
+                                      ? 'bg-emerald-100 text-emerald-700 dark:bg-emerald-950 dark:text-emerald-300'
+                                      : 'bg-slate-100 text-slate-500 dark:bg-slate-800 dark:text-slate-400'
+                                  }`}>
+                                    {isChecked ? 'AUTO-NEW' : 'SKIPPED'}
+                                  </span>
+                                </td>
+                                <td className="p-2.5 font-bold text-slate-900 dark:text-slate-100">{autoS.name}</td>
+                                <td className="p-2.5 font-mono text-2xs">{autoS.unit} • {formatNPR(autoS.costPrice)}</td>
+                                <td className="p-2.5 text-2xs text-emerald-600">Auto-created from Recipes_BOM</td>
+                              </tr>
+                            );
+                          })}
                         </>
                       )}
                     </tbody>
@@ -717,8 +1207,44 @@ export const BulkDataSyncModal: React.FC<BulkDataSyncModalProps> = ({
 
                 {previewSection === 'menu' && (
                   <table className="w-full text-left text-xs">
-                    <thead className="bg-slate-50 dark:bg-slate-800/80 text-3xs uppercase font-bold text-slate-500 sticky top-0">
+                    <thead className="bg-slate-50 dark:bg-slate-800/80 text-3xs uppercase font-bold text-slate-500 sticky top-0 z-10">
                       <tr>
+                        <th className="p-2.5 w-9 text-center">
+                          <input
+                            type="checkbox"
+                            disabled={selectionStats.actionableMenuCount === 0}
+                            checked={
+                              selectionStats.actionableMenuCount > 0 &&
+                              (selectionStats.selectedMenuCreate + selectionStats.selectedMenuUpdate) === selectionStats.actionableMenuCount
+                            }
+                            onChange={(e) => {
+                              if (e.target.checked) {
+                                const all = new Set<string>();
+                                plan.menuActions.forEach((m, idx) => {
+                                  if (m.action === 'create' || m.action === 'update') all.add(`menu-${idx}`);
+                                });
+                                setSelectedMenuKeys(all);
+                              } else {
+                                const droppedNewDishIds = new Set<string>();
+                                plan.menuActions.forEach(m => {
+                                  if (m.action === 'create' && (m.payload as any)?.id) {
+                                    droppedNewDishIds.add((m.payload as any).id);
+                                  }
+                                });
+                                setSelectedMenuKeys(new Set());
+                                if (droppedNewDishIds.size > 0) {
+                                  setSelectedRecipeKeys(prev => {
+                                    const next = new Set(prev);
+                                    droppedNewDishIds.forEach(id => next.delete(id));
+                                    return next;
+                                  });
+                                }
+                              }
+                            }}
+                            title="Select / deselect all menu changes"
+                            className="rounded accent-indigo-600 cursor-pointer"
+                          />
+                        </th>
                         <th className="p-2.5">Action</th>
                         <th className="p-2.5">Dish Name</th>
                         <th className="p-2.5">Dept / Category</th>
@@ -729,27 +1255,44 @@ export const BulkDataSyncModal: React.FC<BulkDataSyncModalProps> = ({
                     <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
                       {plan.menuActions.length === 0 ? (
                         <tr>
-                          <td colSpan={5} className="p-6 text-center text-slate-400">No menu item rows in uploaded file.</td>
+                          <td colSpan={6} className="p-6 text-center text-slate-400">No menu item rows in uploaded file.</td>
                         </tr>
-                      ) : plan.menuActions.map((m, i) => (
-                        <tr key={i}>
-                          <td className="p-2.5">
-                            <span className={`px-2 py-0.5 rounded-md text-3xs font-black uppercase ${
-                              m.action === 'create'
-                                ? 'bg-emerald-100 text-emerald-700 dark:bg-emerald-950 dark:text-emerald-300'
-                                : m.action === 'update'
-                                ? 'bg-blue-100 text-blue-700 dark:bg-blue-950 dark:text-blue-300'
-                                : 'bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-400'
-                            }`}>
-                              {m.action}
-                            </span>
-                          </td>
-                          <td className="p-2.5 font-bold text-slate-900 dark:text-slate-100">{m.row.name}</td>
-                          <td className="p-2.5 text-2xs">{m.row.department} › {m.row.category}</td>
-                          <td className="p-2.5 text-right font-mono font-bold">{formatNPR(m.row.price)}</td>
-                          <td className="p-2.5 text-2xs text-slate-500">{m.changedFields.join(', ') || 'No changes'}</td>
-                        </tr>
-                      ))}
+                      ) : plan.menuActions.map((m, i) => {
+                        const key = `menu-${i}`;
+                        const isActionable = m.action === 'create' || m.action === 'update';
+                        const isChecked = isActionable && selectedMenuKeys.has(key);
+                        return (
+                          <tr key={key} className={isActionable && !isChecked ? 'opacity-50 bg-slate-50/40 dark:bg-slate-900/30' : ''}>
+                            <td className="p-2.5 text-center">
+                              <input
+                                type="checkbox"
+                                disabled={!isActionable}
+                                checked={isChecked}
+                                onChange={() => toggleMenuSelection(key, m.action, (m.payload as any)?.id)}
+                                title={isActionable ? 'Include this menu item' : 'No changes to apply'}
+                                className={`rounded accent-indigo-600 ${isActionable ? 'cursor-pointer' : 'opacity-40 cursor-not-allowed'}`}
+                              />
+                            </td>
+                            <td className="p-2.5">
+                              <span className={`px-2 py-0.5 rounded-md text-3xs font-black uppercase ${
+                                isActionable && !isChecked
+                                  ? 'bg-slate-100 text-slate-500 dark:bg-slate-800 dark:text-slate-400'
+                                  : m.action === 'create'
+                                  ? 'bg-emerald-100 text-emerald-700 dark:bg-emerald-950 dark:text-emerald-300'
+                                  : m.action === 'update'
+                                  ? 'bg-blue-100 text-blue-700 dark:bg-blue-950 dark:text-blue-300'
+                                  : 'bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-400'
+                              }`}>
+                                {isActionable && !isChecked ? 'SKIPPED' : m.action}
+                              </span>
+                            </td>
+                            <td className="p-2.5 font-bold text-slate-900 dark:text-slate-100">{m.row.name}</td>
+                            <td className="p-2.5 text-2xs">{m.row.department} › {m.row.category}</td>
+                            <td className="p-2.5 text-right font-mono font-bold">{formatNPR(m.row.price)}</td>
+                            <td className="p-2.5 text-2xs text-slate-500">{m.changedFields.join(', ') || 'No changes'}</td>
+                          </tr>
+                        );
+                      })}
                     </tbody>
                   </table>
                 )}
@@ -763,8 +1306,8 @@ export const BulkDataSyncModal: React.FC<BulkDataSyncModalProps> = ({
           <div className="text-3xs text-slate-500">
             {parsedWorkbook
               ? hasApplicableChanges
-                ? 'Ready to apply non-destructive sync.'
-                : 'No new or changed items detected.'
+                ? `Ready to apply ${selectionStats.totalSelected} selected non-destructive change${selectionStats.totalSelected === 1 ? '' : 's'}.`
+                : 'Select at least one item to apply, or close to cancel.'
               : 'Upload a file above to preview changes safely.'}
           </div>
           <div className="flex items-center gap-2">
@@ -779,7 +1322,9 @@ export const BulkDataSyncModal: React.FC<BulkDataSyncModalProps> = ({
                 onClick={() => void handleApplySync()}
                 icon={isApplying ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <RefreshCw className="w-3.5 h-3.5" />}
               >
-                {isApplying ? 'Applying Safe Sync...' : 'Apply Safe Sync'}
+                {isApplying
+                  ? 'Applying Safe Sync...'
+                  : `Apply Safe Sync (${selectionStats.totalSelected})`}
               </Button>
             )}
           </div>
