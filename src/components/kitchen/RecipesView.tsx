@@ -3,10 +3,10 @@ import {
   ChefHat, Plus, Edit2, Search, ArrowRight, 
   Trash2, Scale, AlertTriangle, CheckCircle2, 
   X, BookOpen, FileSpreadsheet, Calculator, Copy,
-  ChevronDown, Check
+  ChevronDown, Check, Layers
 } from 'lucide-react';
 import { useApp } from '../../context/AppContext';
-import { Product, RecipeIngredient, StockItem } from '../../types';
+import { KitchenMasterRecipe, Product, RecipeIngredient, StockItem } from '../../types';
 import { formatNPR } from '../../utils/nepalFormatters';
 import { BulkDataSyncModal } from '../common/BulkDataSyncModal';
 import {
@@ -14,6 +14,7 @@ import {
   computeRecipeUnitCostFromStock,
   computeStockUnitCostFromRecipeLine,
   getCompatibleRecipeUnits,
+  getUnitConversionFactor,
   normalizeUnitSymbol
 } from '../../utils/recipeUnitConversion';
 
@@ -31,9 +32,12 @@ type IngredientCatalogOption = {
   unit: string;
   costPrice: number;
   currentStock: number;
+  entryType: 'stock' | 'sub_recipe';
   isStockItem: boolean;
   usedInMenusCount: number;
 };
+
+type RecipeViewTab = 'all' | 'menu' | 'sub_recipes' | 'needs_review';
 
 const normalizeIngredientKey = (name?: string | null): string =>
   String(name || '').trim().toLowerCase().replace(/\s+/g, ' ');
@@ -166,6 +170,11 @@ const IngredientCombobox: React.FC<IngredientComboboxProps> = ({
                 >
                   <div className="flex items-center gap-1.5 min-w-0">
                     {isSelected && <Check className="w-3 h-3 text-blue-600 shrink-0" />}
+                    {opt.entryType === 'sub_recipe' && (
+                      <span className="px-1 py-0.5 rounded bg-purple-100 dark:bg-purple-950 text-purple-700 dark:text-purple-300 text-3xs font-black uppercase shrink-0">
+                        Prep
+                      </span>
+                    )}
                     <span className="truncate">{opt.name}</span>
                   </div>
                   <span className="text-3xs text-slate-400 font-mono shrink-0">
@@ -203,11 +212,30 @@ const IngredientCombobox: React.FC<IngredientComboboxProps> = ({
 };
 
 export const RecipesView: React.FC = () => {
-  const { products, updateProduct, stockItems, addStockItemsBatch, canStaffDo } = useApp();
+  const {
+    products,
+    updateProduct,
+    stockItems,
+    addStockItemsBatch,
+    masterRecipes,
+    addMasterRecipe,
+    updateMasterRecipe,
+    deleteMasterRecipe,
+    canStaffDo
+  } = useApp();
   const canUpdateRecipes = canStaffDo('inventoryStock', 'update');
   const [searchTerm, setSearchTerm] = useState('');
   const [categoryFilter, setCategoryFilter] = useState('all');
+  const [viewTab, setViewTab] = useState<RecipeViewTab>('all');
+
+  // Edit / Create Modal State (supports both Menu Dishes & Prep / Sub-Recipes)
+  const [editingMode, setEditingMode] = useState<'dish' | 'sub_recipe'>('dish');
   const [selectedProduct, setSelectedProduct] = useState<Product | null>(null);
+  const [selectedSubRecipe, setSelectedSubRecipe] = useState<KitchenMasterRecipe | null>(null);
+  const [subRecipeName, setSubRecipeName] = useState('');
+  const [subRecipeCategory, setSubRecipeCategory] = useState('Prep & Sub-Recipes');
+  const [subRecipeYieldQty, setSubRecipeYieldQty] = useState<number>(1);
+  const [subRecipeYieldUnit, setSubRecipeYieldUnit] = useState<string>('batch');
   const [isEditModalOpen, setIsEditModalOpen] = useState(false);
   const [showBulkModal, setShowBulkModal] = useState(false);
 
@@ -240,23 +268,101 @@ export const RecipesView: React.FC = () => {
     return products.filter(p => p.status !== 'discontinued' && p.itemType !== 'raw_ingredient' && !String(p.category || '').toLowerCase().includes('raw'));
   }, [products]);
 
+  const masterRecipesById = useMemo(() => {
+    const map = new Map<string, KitchenMasterRecipe>();
+    (masterRecipes || []).forEach(r => map.set(r.id, r));
+    return map;
+  }, [masterRecipes]);
+
+  const getIngredientRowWarnings = (ing: RecipeIngredient): string[] => {
+    const warns: string[] = [];
+    const u = normalizeUnitSymbol(ing.unit);
+    if (ing.uomMissing || !u) {
+      warns.push(`Missing UOM on "${ing.ingredientName}"`);
+    }
+    if (ing.ingredientType === 'sub_recipe') {
+      const sub = masterRecipesById.get(ing.ingredientId);
+      if (!sub) {
+        warns.push(`Sub-recipe "${ing.ingredientName}" not found`);
+      } else {
+        if (sub.yieldMissing || !sub.yieldQuantity || sub.yieldQuantity <= 0 || !normalizeUnitSymbol(sub.yieldUnit)) {
+          warns.push(`Prep "${sub.name}" needs Batch Yield`);
+        } else if (u && getUnitConversionFactor(u, sub.yieldUnit) === null) {
+          warns.push(`Unit "${u}" ≠ "${sub.name}" yield unit (${sub.yieldUnit})`);
+        }
+      }
+    } else if (!ing.ingredientId) {
+      warns.push(`"${ing.ingredientName}" not linked to Pantry Stock`);
+    }
+    return warns;
+  };
+
+  const getSubRecipeWarnings = (sub: KitchenMasterRecipe): string[] => {
+    const warns: string[] = [];
+    if (sub.yieldMissing || !sub.yieldQuantity || sub.yieldQuantity <= 0 || !normalizeUnitSymbol(sub.yieldUnit)) {
+      warns.push('Batch Yield missing — set actual yield qty & unit to enable cost/yield & auto-deduction.');
+    }
+    (sub.ingredients || []).forEach(ing => {
+      warns.push(...getIngredientRowWarnings(ing));
+    });
+    return Array.from(new Set(warns));
+  };
+
+  const getDishWarnings = (dish: Product): string[] => {
+    const warns: string[] = [];
+    if (Number(dish.retailPrice || 0) <= 0) {
+      warns.push('Selling price is Rs. 0 (Draft Menu Item)');
+    }
+    (dish.recipeIngredients || []).forEach(ing => {
+      warns.push(...getIngredientRowWarnings(ing));
+    });
+    return Array.from(new Set(warns));
+  };
+
+  const needsReviewCount = useMemo(() => {
+    const subCount = (masterRecipes || []).filter(sr => getSubRecipeWarnings(sr).length > 0).length;
+    const dishCount = menuItems.filter(d => getDishWarnings(d).length > 0).length;
+    return subCount + dishCount;
+  }, [masterRecipes, menuItems, masterRecipesById]);
+
+  const filteredSubRecipes = useMemo(() => {
+    if (viewTab === 'menu') return [];
+    const q = String(searchTerm || '').toLowerCase();
+    return (masterRecipes || []).filter(sr => {
+      const matchSearch =
+        String(sr.name || '').toLowerCase().includes(q) ||
+        String(sr.category || '').toLowerCase().includes(q) ||
+        (sr.ingredients || []).some(i => String(i.ingredientName || '').toLowerCase().includes(q));
+      const matchCat = categoryFilter === 'all' || sr.category === categoryFilter;
+      const matchReview = viewTab !== 'needs_review' || getSubRecipeWarnings(sr).length > 0;
+      return matchSearch && matchCat && matchReview;
+    });
+  }, [masterRecipes, searchTerm, categoryFilter, viewTab, masterRecipesById]);
+
   const filteredMenuItems = useMemo(() => {
+    if (viewTab === 'sub_recipes') return [];
     const q = String(searchTerm || '').toLowerCase();
     return menuItems.filter(item => {
-      const matchSearch = String(item.name || '').toLowerCase().includes(q) || 
-                          String(item.category || '').toLowerCase().includes(q);
+      const matchSearch =
+        String(item.name || '').toLowerCase().includes(q) ||
+        String(item.category || '').toLowerCase().includes(q) ||
+        (item.recipeIngredients || []).some(i => String(i.ingredientName || '').toLowerCase().includes(q));
       const matchCat = categoryFilter === 'all' || item.category === categoryFilter;
-      return matchSearch && matchCat;
+      const matchReview = viewTab !== 'needs_review' || getDishWarnings(item).length > 0;
+      return matchSearch && matchCat && matchReview;
     });
-  }, [menuItems, searchTerm, categoryFilter]);
+  }, [menuItems, searchTerm, categoryFilter, viewTab, masterRecipesById]);
 
   const categories = useMemo(() => {
     const set = new Set<string>();
     menuItems.forEach(m => {
       if (m.category) set.add(m.category);
     });
+    (masterRecipes || []).forEach(sr => {
+      if (sr.category) set.add(sr.category);
+    });
     return Array.from(set);
-  }, [menuItems]);
+  }, [menuItems, masterRecipes]);
 
   // Overall menu average food cost % across mapped dishes
   const menuAvgFoodCostPercent = useMemo(() => {
@@ -277,10 +383,29 @@ export const RecipesView: React.FC = () => {
   const [modalSellingPrice, setModalSellingPrice] = useState<number>(0);
   const [lastAddedRowIdx, setLastAddedRowIdx] = useState<number | null>(null);
 
-  // Unified deduplicated ingredient catalog (Pantry Stock + all existing saved recipe ingredients)
+  // Unified deduplicated ingredient catalog (Pantry Stock + Prep/Sub-Recipes + existing saved recipe ingredients)
   const ingredientCatalog = useMemo<IngredientCatalogOption[]>(() => {
     const map = new Map<string, IngredientCatalogOption>();
     const usageByMenu = new Map<string, Set<string>>();
+
+    // Register Prep / Sub-Recipes (cannot link self when editing a sub-recipe)
+    (masterRecipes || []).forEach(sr => {
+      if (editingMode === 'sub_recipe' && selectedSubRecipe && sr.id === selectedSubRecipe.id) return;
+      const key = `sub::${normalizeIngredientKey(sr.name)}`;
+      if (!sr.name?.trim()) return;
+      const yieldUnitNorm = normalizeUnitSymbol(sr.yieldUnit) || sr.yieldUnit || 'batch';
+      map.set(key, {
+        id: sr.id,
+        name: sr.name.trim(),
+        category: sr.category || 'Prep & Sub-Recipes',
+        unit: yieldUnitNorm,
+        costPrice: Number(sr.costPerYieldUnit || 0),
+        currentStock: 0,
+        entryType: 'sub_recipe',
+        isStockItem: false,
+        usedInMenusCount: 0
+      });
+    });
 
     rawIngredients.forEach(raw => {
       const key = normalizeIngredientKey(raw.name);
@@ -292,6 +417,7 @@ export const RecipesView: React.FC = () => {
         unit: normalizeUnitSymbol(raw.unit) || raw.unit || 'kg',
         costPrice: Number(raw.costPrice || 0),
         currentStock: Number(raw.currentStock || 0),
+        entryType: 'stock',
         isStockItem: true,
         usedInMenusCount: 0
       });
@@ -299,21 +425,24 @@ export const RecipesView: React.FC = () => {
 
     const registerIngredientRef = (ing: RecipeIngredient, menuId: string) => {
       const name = String(ing.ingredientName || '').trim();
-      const key = normalizeIngredientKey(name);
-      if (!key) return;
+      const nameKey = normalizeIngredientKey(name);
+      if (!nameKey) return;
 
-      if (!usageByMenu.has(key)) usageByMenu.set(key, new Set<string>());
-      usageByMenu.get(key)!.add(menuId);
+      if (!usageByMenu.has(nameKey)) usageByMenu.set(nameKey, new Set<string>());
+      usageByMenu.get(nameKey)!.add(menuId);
 
-      if (!map.has(key)) {
-        const normUnit = normalizeUnitSymbol(ing.stockUnit || ing.unit) || ing.unit || 'g';
-        map.set(key, {
+      if (ing.ingredientType === 'sub_recipe' || map.has(`sub::${nameKey}`)) return;
+
+      if (!map.has(nameKey)) {
+        const normUnit = normalizeUnitSymbol(ing.stockUnit || ing.unit) || ing.unit || '';
+        map.set(nameKey, {
           id: ing.ingredientId || '',
           name,
           category: ing.category || 'Kitchen Ingredients',
-          unit: normUnit,
+          unit: normUnit || 'g',
           costPrice: Number(ing.costPerUnit || 0),
           currentStock: 0,
+          entryType: 'stock',
           isStockItem: false,
           usedInMenusCount: 0
         });
@@ -328,21 +457,26 @@ export const RecipesView: React.FC = () => {
     });
 
     // Include already-typed rows inside the open modal so Standard <-> Half portions share them immediately
-    const draftMenuId = selectedProduct?.id || '__draft__';
+    const draftMenuId = selectedProduct?.id || selectedSubRecipe?.id || '__draft__';
     activeRecipe.forEach(ing => registerIngredientRef(ing, draftMenuId));
     portionRecipes.forEach(pr => pr.ingredients.forEach(ing => registerIngredientRef(ing, draftMenuId)));
 
-    return Array.from(map.entries())
-      .map(([key, opt]) => ({
+    return Array.from(map.values())
+      .map(opt => ({
         ...opt,
-        usedInMenusCount: usageByMenu.get(key)?.size || 0
+        usedInMenusCount: usageByMenu.get(normalizeIngredientKey(opt.name))?.size || 0
       }))
-      .sort((a, b) => a.name.localeCompare(b.name));
-  }, [rawIngredients, menuItems, selectedProduct?.id, activeRecipe, portionRecipes]);
+      .sort((a, b) => {
+        if (a.entryType !== b.entryType) return a.entryType === 'sub_recipe' ? -1 : 1;
+        return a.name.localeCompare(b.name);
+      });
+  }, [rawIngredients, masterRecipes, menuItems, editingMode, selectedProduct?.id, selectedSubRecipe, activeRecipe, portionRecipes]);
 
   const handleOpenEditRecipe = (product: Product) => {
     if (!canUpdateRecipes) return;
+    setEditingMode('dish');
     setSelectedProduct(product);
+    setSelectedSubRecipe(null);
     setActiveRecipe(product.recipeIngredients ? product.recipeIngredients.map(i => ({ ...i })) : []);
     setPortionRecipes(
       product.portionRecipes
@@ -355,6 +489,24 @@ export const RecipesView: React.FC = () => {
     setActivePortionTab('standard');
     setTargetFoodCostPct(product.targetFoodCostPercent || 32);
     setModalSellingPrice(product.retailPrice || 0);
+    setLastAddedRowIdx(null);
+    setIsEditModalOpen(true);
+  };
+
+  const handleOpenSubRecipeModal = (sub?: KitchenMasterRecipe) => {
+    if (!canUpdateRecipes) return;
+    setEditingMode('sub_recipe');
+    setSelectedProduct(null);
+    setSelectedSubRecipe(sub || null);
+    setSubRecipeName(sub?.name || '');
+    setSubRecipeCategory(sub?.category || 'Prep & Sub-Recipes');
+    setSubRecipeYieldQty(sub?.yieldQuantity || 1);
+    setSubRecipeYieldUnit(normalizeUnitSymbol(sub?.yieldUnit) || sub?.yieldUnit || 'kg');
+    setActiveRecipe(sub?.ingredients ? sub.ingredients.map(i => ({ ...i })) : []);
+    setPortionRecipes([]);
+    setActivePortionTab('standard');
+    setTargetFoodCostPct(sub?.targetFoodCostPercent || 25);
+    setModalSellingPrice(0);
     setLastAddedRowIdx(null);
     setIsEditModalOpen(true);
   };
@@ -383,12 +535,13 @@ export const RecipesView: React.FC = () => {
     }
   };
 
-  const COMMON_CUSTOM_UNITS = ['g', 'kg', 'ml', 'L', 'pcs', 'portion', 'pack'];
+  const COMMON_CUSTOM_UNITS = ['g', 'kg', 'ml', 'L', 'pcs', 'portion', 'pack', 'batch'];
 
   const handleAddIngredientRow = () => {
     const newRow: RecipeIngredient = {
       ingredientId: '',
       ingredientName: '',
+      ingredientType: 'stock',
       category: 'Kitchen Ingredients',
       quantityRequired: 0,
       unit: 'g',
@@ -424,11 +577,14 @@ export const RecipesView: React.FC = () => {
         ...current,
         ingredientId: option.id,
         ingredientName: option.name,
+        ingredientType: option.entryType,
         category: option.category,
         unit: preferredUnit,
         stockUnit: option.unit,
         costPerUnit: resolvedUnitCost,
-        totalCost: nextTotalCost
+        totalCost: nextTotalCost,
+        uomMissing: false,
+        warningNote: undefined
       };
       return updated;
     });
@@ -449,6 +605,7 @@ export const RecipesView: React.FC = () => {
         updated[index] = {
           ...current,
           ingredientId: '',
+          ingredientType: 'stock',
           stockUnit: '',
           category: 'Kitchen Ingredients',
           ingredientName: name
@@ -459,24 +616,42 @@ export const RecipesView: React.FC = () => {
   };
 
   const handleUnitChange = (index: number, newUnit: string) => {
+    const cleanNewUnit = normalizeUnitSymbol(newUnit) || newUnit;
     setDisplayedIngredients(prev => {
       const updated = [...prev];
       const row = updated[index];
-      const raw = rawIngredients.find(r => r.id === row.ingredientId);
+      const raw = row.ingredientId ? rawIngredients.find(r => r.id === row.ingredientId) : undefined;
+      const sub = row.ingredientId ? masterRecipesById.get(row.ingredientId) : undefined;
       const qty = Number(row.quantityRequired || 0);
-      const unitCost = raw
-        ? computeRecipeUnitCostFromStock(raw.costPrice || 0, raw.unit, newUnit)
-        : computeRecipeUnitCostFromStock(row.costPerUnit || 0, row.unit, newUnit);
+
+      if (!cleanNewUnit) {
+        updated[index] = {
+          ...row,
+          unit: '',
+          uomMissing: true,
+          warningNote: 'Missing UOM — assign unit before stock deduction'
+        };
+        return updated;
+      }
+
+      const unitCost = sub
+        ? computeRecipeUnitCostFromStock(sub.costPerYieldUnit || 0, sub.yieldUnit, cleanNewUnit)
+        : raw
+        ? computeRecipeUnitCostFromStock(raw.costPrice || 0, raw.unit, cleanNewUnit)
+        : computeRecipeUnitCostFromStock(row.costPerUnit || 0, row.unit || cleanNewUnit, cleanNewUnit);
+
       const nextTotal =
         unitCost > 0
           ? Number((unitCost * qty).toFixed(4))
           : Number(row.totalCost || 0);
       updated[index] = {
         ...row,
-        unit: normalizeUnitSymbol(newUnit) || newUnit,
-        stockUnit: raw?.unit || row.stockUnit,
+        unit: cleanNewUnit,
+        stockUnit: sub?.yieldUnit || raw?.unit || row.stockUnit,
         costPerUnit: unitCost > 0 ? unitCost : (qty > 0 && nextTotal > 0 ? Number((nextTotal / qty).toFixed(6)) : 0),
-        totalCost: nextTotal
+        totalCost: nextTotal,
+        uomMissing: false,
+        warningNote: undefined
       };
       return updated;
     });
@@ -580,17 +755,38 @@ export const RecipesView: React.FC = () => {
 
   const handleSaveRecipe = async () => {
     if (!canUpdateRecipes) return;
-    if (!selectedProduct) return;
+    if (editingMode === 'dish' && !selectedProduct) return;
+    if (editingMode === 'sub_recipe' && !subRecipeName.trim()) return;
 
     const cleanedActiveRecipe = activeRecipe
       .filter(ing => String(ing.ingredientName || '').trim().length > 0)
-      .map(ing => ({ ...ing, ingredientName: ing.ingredientName.trim() }));
+      .map(ing => {
+        const normU = normalizeUnitSymbol(ing.unit);
+        const missingUom = Boolean(ing.uomMissing || !normU);
+        return {
+          ...ing,
+          ingredientName: ing.ingredientName.trim(),
+          unit: missingUom ? '' : normU,
+          uomMissing: missingUom || undefined,
+          warningNote: missingUom ? 'Missing UOM — assign unit before stock deduction' : undefined
+        };
+      });
 
     const cleanedPortionRecipes = portionRecipes.map(pr => ({
       ...pr,
       ingredients: pr.ingredients
         .filter(ing => String(ing.ingredientName || '').trim().length > 0)
-        .map(ing => ({ ...ing, ingredientName: ing.ingredientName.trim() }))
+        .map(ing => {
+          const normU = normalizeUnitSymbol(ing.unit);
+          const missingUom = Boolean(ing.uomMissing || !normU);
+          return {
+            ...ing,
+            ingredientName: ing.ingredientName.trim(),
+            unit: missingUom ? '' : normU,
+            uomMissing: missingUom || undefined,
+            warningNote: missingUom ? 'Missing UOM — assign unit before stock deduction' : undefined
+          };
+        })
     }));
 
     // Build lookup of existing Pantry Stock items (case-insensitive by name and by id)
@@ -602,7 +798,7 @@ export const RecipesView: React.FC = () => {
       if (key && !stockByKey.has(key)) stockByKey.set(key, s);
     });
 
-    // Collect any brand-new typed ingredients so they are saved once to Pantry Stock and shared across all menus
+    // Collect brand-new typed raw ingredients ONLY when UOM is known (never auto-guess units for blank UOM!)
     const newStockDraftsByKey = new Map<string, Omit<StockItem, 'id' | 'createdAt' | 'updatedAt'>>();
     const allIngredientRows = [
       ...cleanedActiveRecipe,
@@ -610,11 +806,17 @@ export const RecipesView: React.FC = () => {
     ];
 
     allIngredientRows.forEach(ing => {
+      if (ing.ingredientType === 'sub_recipe') return;
       const key = normalizeIngredientKey(ing.ingredientName);
       if (!key) return;
+      if (ing.uomMissing || !normalizeUnitSymbol(ing.unit)) return;
+
+      const subByName = masterRecipes.find(r => normalizeIngredientKey(r.name) === key);
+      if (subByName) return;
+
       const existing = (ing.ingredientId ? stockById.get(ing.ingredientId) : undefined) || stockByKey.get(key);
       if (!existing && !newStockDraftsByKey.has(key)) {
-        const normRecipeUnit = normalizeUnitSymbol(ing.unit) || ing.unit || 'g';
+        const normRecipeUnit = normalizeUnitSymbol(ing.unit);
         const baseStockUnit =
           normRecipeUnit === 'g' || normRecipeUnit === 'mg'
             ? 'kg'
@@ -660,6 +862,23 @@ export const RecipesView: React.FC = () => {
     }
 
     const resolveCanonicalIngredient = (ing: RecipeIngredient): RecipeIngredient => {
+      if (ing.ingredientType === 'sub_recipe') {
+        const matchedSub =
+          (ing.ingredientId ? masterRecipesById.get(ing.ingredientId) : undefined) ||
+          masterRecipes.find(r => normalizeIngredientKey(r.name) === normalizeIngredientKey(ing.ingredientName));
+        if (matchedSub) {
+          return {
+            ...ing,
+            ingredientId: matchedSub.id,
+            ingredientName: matchedSub.name,
+            ingredientType: 'sub_recipe',
+            category: matchedSub.category || ing.category,
+            stockUnit: normalizeUnitSymbol(matchedSub.yieldUnit) || matchedSub.yieldUnit
+          };
+        }
+        return ing;
+      }
+
       const key = normalizeIngredientKey(ing.ingredientName);
       const matched =
         (ing.ingredientId ? stockById.get(ing.ingredientId) : undefined) ||
@@ -670,6 +889,7 @@ export const RecipesView: React.FC = () => {
         ...ing,
         ingredientId: matched.id,
         ingredientName: matched.name,
+        ingredientType: 'stock',
         category: matched.category || ing.category,
         stockUnit: normalizeUnitSymbol(matched.unit) || matched.unit
       };
@@ -681,16 +901,53 @@ export const RecipesView: React.FC = () => {
       ingredients: pr.ingredients.map(resolveCanonicalIngredient)
     }));
 
-    const cleanedStandardCost = resolvedActiveRecipe.reduce(
-      (sum, item) => sum + Number(item.totalCost || 0),
-      0
+    const cleanedStandardCost = Number(
+      resolvedActiveRecipe.reduce((sum, item) => sum + Number(item.totalCost || 0), 0).toFixed(2)
     );
+
+    if (editingMode === 'sub_recipe') {
+      const cleanYieldQty = Number(subRecipeYieldQty || 0);
+      const cleanYieldUnit = normalizeUnitSymbol(subRecipeYieldUnit) || subRecipeYieldUnit || 'batch';
+      const yieldMissing = !(cleanYieldQty > 0) || !cleanYieldUnit;
+      const safeYield = cleanYieldQty > 0 ? cleanYieldQty : 1;
+      const costPerYieldUnit = Number((cleanedStandardCost / safeYield).toFixed(4));
+      const warns: string[] = [];
+      if (yieldMissing) {
+        warns.push('Batch Yield missing — set actual yield qty & unit.');
+      }
+      resolvedActiveRecipe.forEach(r => warns.push(...getIngredientRowWarnings(r)));
+
+      const payload = {
+        name: subRecipeName.trim(),
+        category: subRecipeCategory.trim() || 'Prep & Sub-Recipes',
+        type: 'batch_base' as const,
+        yieldQuantity: safeYield,
+        yieldUnit: cleanYieldUnit,
+        yieldMissing,
+        ingredients: resolvedActiveRecipe,
+        totalCost: cleanedStandardCost,
+        costPerYieldUnit,
+        targetFoodCostPercent: targetFoodCostPct,
+        warnings: Array.from(new Set(warns)),
+        needsReview: warns.length > 0
+      };
+
+      if (selectedSubRecipe) {
+        await updateMasterRecipe(selectedSubRecipe.id, payload);
+      } else {
+        await addMasterRecipe(payload);
+      }
+      setIsEditModalOpen(false);
+      return;
+    }
+
+    if (!selectedProduct) return;
 
     const patch: Partial<Product> = {
       recipeIngredients: resolvedActiveRecipe,
       portionRecipes: resolvedPortionRecipes,
       targetFoodCostPercent: targetFoodCostPct,
-      costPrice: cleanedStandardCost > 0 ? Number(cleanedStandardCost.toFixed(2)) : 0
+      costPrice: cleanedStandardCost > 0 ? cleanedStandardCost : 0
     };
 
     if (modalSellingPrice > 0 && modalSellingPrice !== selectedProduct.retailPrice) {
@@ -729,54 +986,281 @@ export const RecipesView: React.FC = () => {
               <strong className="text-amber-900 dark:text-amber-100">{menuAvgFoodCostPercent}%</strong>
             </div>
           )}
+          <div className="px-3.5 py-1.5 rounded-xl bg-purple-50 dark:bg-purple-950/40 border border-purple-200 dark:border-purple-800/60 text-xs">
+            <span className="text-purple-700 dark:text-purple-300">Prep / Sub-Recipes:</span>{' '}
+            <strong className="text-purple-900 dark:text-purple-100">{masterRecipes.length}</strong>
+          </div>
           <div className="px-3.5 py-1.5 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-xs">
             <span className="text-slate-500">Pantry Ingredients:</span>{' '}
             <strong className="text-slate-900 dark:text-slate-100">{rawIngredients.length} items</strong>
           </div>
           {canUpdateRecipes && (
-            <button
-              type="button"
-              onClick={() => setShowBulkModal(true)}
-              className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold shadow-xs transition-colors cursor-pointer"
-            >
-              <FileSpreadsheet className="w-3.5 h-3.5" />
-              <span>Bulk Import / Export</span>
-            </button>
+            <>
+              <button
+                type="button"
+                onClick={() => handleOpenSubRecipeModal()}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-purple-600 hover:bg-purple-700 text-white text-xs font-bold shadow-xs transition-colors cursor-pointer"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                <span>New Prep / Sub-Recipe</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setShowBulkModal(true)}
+                className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold shadow-xs transition-colors cursor-pointer"
+              >
+                <FileSpreadsheet className="w-3.5 h-3.5" />
+                <span>Bulk Import / Export</span>
+              </button>
+            </>
           )}
         </div>
       </div>
 
-      {/* Filter Bar */}
-      <div className="bg-white dark:bg-slate-900 p-3.5 rounded-xl border border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-3">
-        <div className="relative flex-1 min-w-[200px]">
-          <Search className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" />
-          <input
-            type="text"
-            placeholder="Search dish or recipe by name..."
-            value={searchTerm}
-            onChange={(e) => setSearchTerm(e.target.value)}
-            className="w-full pl-9 pr-3 py-1.5 text-xs rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 focus:outline-none focus:ring-1 focus:ring-blue-500"
-          />
+      {/* Filter Bar + Type Tabs */}
+      <div className="bg-white dark:bg-slate-900 p-3.5 rounded-xl border border-slate-200 dark:border-slate-800 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="relative flex-1 min-w-[200px]">
+            <Search className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" />
+            <input
+              type="text"
+              placeholder="Search dish, prep recipe, or ingredient..."
+              value={searchTerm}
+              onChange={(e) => setSearchTerm(e.target.value)}
+              className="w-full pl-9 pr-3 py-1.5 text-xs rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 focus:outline-none focus:ring-1 focus:ring-blue-500"
+            />
+          </div>
+
+          <div className="flex items-center gap-2 text-xs">
+            <select
+              value={categoryFilter}
+              onChange={(e) => setCategoryFilter(e.target.value)}
+              className="px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-700 dark:text-slate-300 font-medium"
+            >
+              <option value="all">All Categories</option>
+              {categories.map(cat => (
+                <option key={cat} value={cat}>{cat}</option>
+              ))}
+            </select>
+          </div>
         </div>
 
-        <div className="flex items-center gap-2 text-xs">
-          <select
-            value={categoryFilter}
-            onChange={(e) => setCategoryFilter(e.target.value)}
-            className="px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-700 dark:text-slate-300 font-medium"
+        <div className="flex items-center gap-1.5 flex-wrap">
+          <button
+            type="button"
+            onClick={() => setViewTab('all')}
+            className={`px-3 py-1 rounded-lg text-xs font-bold cursor-pointer ${
+              viewTab === 'all'
+                ? 'bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900'
+                : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
+            }`}
           >
-            <option value="all">All Categories</option>
-            {categories.map(cat => (
-              <option key={cat} value={cat}>{cat}</option>
-            ))}
-          </select>
+            All ({menuItems.length + masterRecipes.length})
+          </button>
+          <button
+            type="button"
+            onClick={() => setViewTab('menu')}
+            className={`px-3 py-1 rounded-lg text-xs font-bold cursor-pointer ${
+              viewTab === 'menu'
+                ? 'bg-blue-600 text-white'
+                : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
+            }`}
+          >
+            Menu Dishes ({menuItems.length})
+          </button>
+          <button
+            type="button"
+            onClick={() => setViewTab('sub_recipes')}
+            className={`px-3 py-1 rounded-lg text-xs font-bold cursor-pointer flex items-center gap-1 ${
+              viewTab === 'sub_recipes'
+                ? 'bg-purple-600 text-white'
+                : 'bg-purple-50 dark:bg-purple-950/40 text-purple-700 dark:text-purple-300 border border-purple-200/70 dark:border-purple-800'
+            }`}
+          >
+            <Layers className="w-3 h-3" />
+            <span>Prep &amp; Sub-Recipes ({masterRecipes.length})</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setViewTab('needs_review')}
+            className={`px-3 py-1 rounded-lg text-xs font-bold cursor-pointer flex items-center gap-1 ${
+              viewTab === 'needs_review'
+                ? 'bg-amber-600 text-white'
+                : needsReviewCount > 0
+                ? 'bg-amber-50 dark:bg-amber-950/40 text-amber-800 dark:text-amber-300 border border-amber-200 dark:border-amber-800'
+                : 'bg-slate-100 dark:bg-slate-800 text-slate-500'
+            }`}
+          >
+            <AlertTriangle className="w-3 h-3" />
+            <span>Needs Review ({needsReviewCount})</span>
+          </button>
         </div>
       </div>
 
+      {/* Empty Search Notice */}
+      {filteredSubRecipes.length === 0 && filteredMenuItems.length === 0 && (
+        <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-8 text-center text-xs text-slate-500">
+          No recipes match the current filter.
+        </div>
+      )}
+
       {/* Recipe Cards Grid */}
       <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+        {/* Prep / Sub-Recipe Cards */}
+        {filteredSubRecipes.map(sub => {
+          const ingredients = sub.ingredients || [];
+          const subWarnings = getSubRecipeWarnings(sub);
+          const yieldQty = Number(sub.yieldQuantity || 1);
+          const yieldUnit = normalizeUnitSymbol(sub.yieldUnit) || sub.yieldUnit || 'batch';
+          const costPerUnit = yieldQty > 0 ? Number(sub.totalCost || 0) / yieldQty : Number(sub.totalCost || 0);
+
+          return (
+            <div
+              key={sub.id}
+              className="bg-white dark:bg-slate-900 border border-purple-200 dark:border-purple-800/70 rounded-2xl p-4.5 shadow-2xs hover:shadow-xs transition-all flex flex-col justify-between"
+            >
+              <div>
+                <div className="flex items-start justify-between gap-3">
+                  <div>
+                    <div className="flex items-center gap-1.5 flex-wrap">
+                      <h3 className="text-sm font-bold text-slate-900 dark:text-slate-100">
+                        {sub.name}
+                      </h3>
+                      <span className="text-3xs px-1.5 py-0.5 rounded bg-purple-100 dark:bg-purple-950 text-purple-700 dark:text-purple-300 font-bold">
+                        Prep / Sub-Recipe
+                      </span>
+                      <span className="text-3xs px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 font-semibold">
+                        Not on POS
+                      </span>
+                    </div>
+                    <p className="text-3xs text-slate-500 mt-0.5">
+                      {sub.category || 'Prep & Sub-Recipes'}
+                      {sub.sourceSheet ? ` • Sheet: ${sub.sourceSheet}` : ''}
+                    </p>
+                  </div>
+
+                  {canUpdateRecipes && (
+                    <button
+                      type="button"
+                      onClick={() => handleOpenSubRecipeModal(sub)}
+                      className="p-1.5 rounded-lg border border-purple-200 dark:border-purple-800 hover:bg-purple-50 hover:text-purple-700 dark:hover:bg-purple-950/60 text-purple-600 cursor-pointer"
+                      title="Edit Prep / Sub-Recipe"
+                    >
+                      <Edit2 className="w-3.5 h-3.5" />
+                    </button>
+                  )}
+                </div>
+
+                {/* Batch Yield & Cost Card */}
+                <div className="mt-3 grid grid-cols-2 gap-2 p-2.5 rounded-xl bg-purple-50/50 dark:bg-purple-950/25 border border-purple-100 dark:border-purple-900/60 text-xs">
+                  <div>
+                    <span className="text-3xs text-slate-400 uppercase font-semibold">Batch Cost</span>
+                    <p className="font-bold text-slate-900 dark:text-slate-100">{formatNPR(sub.totalCost || 0)}</p>
+                  </div>
+                  <div className="text-right">
+                    <span className="text-3xs text-slate-400 uppercase font-semibold">Batch Yield</span>
+                    <p className={`font-black flex items-center justify-end gap-1 ${sub.yieldMissing ? 'text-amber-600 dark:text-amber-400' : 'text-purple-700 dark:text-purple-300'}`}>
+                      {sub.yieldMissing ? 'Missing Yield' : `${yieldQty} ${yieldUnit}`}
+                      {sub.yieldMissing && <AlertTriangle className="w-3 h-3" />}
+                    </p>
+                    {!sub.yieldMissing && (
+                      <span className="text-3xs text-slate-500 font-mono">
+                        {formatNPR(costPerUnit)}/{yieldUnit}
+                      </span>
+                    )}
+                  </div>
+                </div>
+
+                {/* Warnings Box */}
+                {subWarnings.length > 0 && (
+                  <div className="mt-2.5 p-2 rounded-xl bg-amber-50 dark:bg-amber-950/40 border border-amber-200/80 dark:border-amber-800/70 space-y-0.5 text-3xs text-amber-800 dark:text-amber-200">
+                    {subWarnings.slice(0, 3).map((w, wi) => (
+                      <div key={wi} className="flex items-start gap-1">
+                        <AlertTriangle className="w-3 h-3 shrink-0 mt-0.5 text-amber-600" />
+                        <span>{w}</span>
+                      </div>
+                    ))}
+                    {subWarnings.length > 3 && (
+                      <div className="text-3xs font-semibold">+{subWarnings.length - 3} more warning(s) — click Edit to resolve</div>
+                    )}
+                  </div>
+                )}
+
+                {/* Ingredients List */}
+                <div className="mt-3 space-y-1.5">
+                  <span className="text-3xs font-bold text-slate-400 uppercase tracking-wider">
+                    Batch Ingredients ({ingredients.length})
+                  </span>
+                  {ingredients.length === 0 ? (
+                    <p className="text-3xs text-amber-600 bg-amber-50 dark:bg-amber-950/40 p-2 rounded-lg border border-amber-200/60">
+                      No ingredients mapped yet.
+                    </p>
+                  ) : (
+                    <div className="space-y-1 max-h-40 overflow-y-auto pr-1">
+                      {ingredients.map((ing, idx) => {
+                        const unitMissing = Boolean(ing.uomMissing || !normalizeUnitSymbol(ing.unit));
+                        return (
+                          <div
+                            key={idx}
+                            className={`flex items-center justify-between text-2xs p-1.5 rounded-lg border ${
+                              unitMissing
+                                ? 'bg-amber-50/70 dark:bg-amber-950/30 border-amber-200 dark:border-amber-800'
+                                : 'bg-slate-50/80 dark:bg-slate-800/40 border-slate-100 dark:border-slate-800'
+                            }`}
+                          >
+                            <div className="flex items-center gap-1 min-w-0">
+                              {ing.prepStage && (
+                                <span className="px-1 py-0.5 rounded bg-indigo-100 dark:bg-indigo-950 text-indigo-700 dark:text-indigo-300 text-3xs font-bold uppercase shrink-0">
+                                  {ing.prepStage}
+                                </span>
+                              )}
+                              <span className="text-slate-700 dark:text-slate-300 font-medium truncate">
+                                {ing.ingredientName}
+                              </span>
+                            </div>
+                            <div className="flex items-center gap-2 font-mono shrink-0">
+                              {unitMissing ? (
+                                <span className="text-amber-700 dark:text-amber-300 font-bold">
+                                  {ing.quantityRequired} ⚠ Missing UOM
+                                </span>
+                              ) : (
+                                <span className="text-slate-500">{ing.quantityRequired} {normalizeUnitSymbol(ing.unit) || ing.unit}</span>
+                              )}
+                              <span className="font-bold text-slate-900 dark:text-slate-100">{formatNPR(ing.totalCost)}</span>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              </div>
+
+              <div className="pt-3 mt-3 border-t border-slate-100 dark:border-slate-800 flex items-center justify-between">
+                <span className="text-3xs text-slate-400">
+                  Linkable in Menu Dishes
+                </span>
+                {canUpdateRecipes ? (
+                  <button
+                    type="button"
+                    onClick={() => handleOpenSubRecipeModal(sub)}
+                    className="text-xs font-semibold text-purple-600 dark:text-purple-400 hover:underline flex items-center gap-1 cursor-pointer"
+                  >
+                    <span>Configure Prep Recipe</span>
+                    <ArrowRight className="w-3 h-3" />
+                  </button>
+                ) : (
+                  <span className="text-3xs font-semibold text-slate-400">View Only</span>
+                )}
+              </div>
+            </div>
+          );
+        })}
+
+        {/* Menu Dish Cards */}
         {filteredMenuItems.map(dish => {
           const ingredients = dish.recipeIngredients || [];
+          const dishWarnings = getDishWarnings(dish);
           const foodCostNpr = ingredients.reduce((sum, i) => sum + Number(i.totalCost || 0), 0);
           const foodCostPercent = dish.retailPrice > 0 ? Math.round((foodCostNpr / dish.retailPrice) * 100) : 0;
           const threshold = dish.targetFoodCostPercent || 35;
@@ -798,6 +1282,11 @@ export const RecipesView: React.FC = () => {
                       {dish.portionRecipes && dish.portionRecipes.length > 0 && (
                         <span className="text-3xs px-1.5 py-0.5 rounded bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 font-bold">
                           +{dish.portionRecipes.length} Portion{dish.portionRecipes.length > 1 ? 's' : ''}
+                        </span>
+                      )}
+                      {dish.retailPrice <= 0 && (
+                        <span className="text-3xs px-1.5 py-0.5 rounded bg-amber-100 dark:bg-amber-950 text-amber-800 dark:text-amber-300 font-bold">
+                          Draft Rs. 0
                         </span>
                       )}
                     </div>
@@ -842,6 +1331,20 @@ export const RecipesView: React.FC = () => {
                   </div>
                 </div>
 
+                {dishWarnings.length > 0 && (
+                  <div className="mt-2.5 p-2 rounded-xl bg-amber-50 dark:bg-amber-950/40 border border-amber-200/80 dark:border-amber-800/70 space-y-0.5 text-3xs text-amber-800 dark:text-amber-200">
+                    {dishWarnings.slice(0, 3).map((w, wi) => (
+                      <div key={wi} className="flex items-start gap-1">
+                        <AlertTriangle className="w-3 h-3 shrink-0 mt-0.5 text-amber-600" />
+                        <span>{w}</span>
+                      </div>
+                    ))}
+                    {dishWarnings.length > 3 && (
+                      <div className="text-3xs font-semibold">+{dishWarnings.length - 3} more warning(s)</div>
+                    )}
+                  </div>
+                )}
+
                 {/* Ingredients List */}
                 <div className="mt-3 space-y-1.5">
                   <span className="text-3xs font-bold text-slate-400 uppercase tracking-wider">
@@ -850,21 +1353,49 @@ export const RecipesView: React.FC = () => {
 
                   {ingredients.length === 0 ? (
                     <p className="text-3xs text-amber-600 dark:text-amber-400 bg-amber-50 dark:bg-amber-950/40 p-2 rounded-lg border border-amber-200/60">
-                      No recipe mapped yet. Click Edit to link raw pantry items.
+                      No recipe mapped yet. Click Edit to link raw pantry items or prep recipes.
                     </p>
                   ) : (
                     <div className="space-y-1 max-h-36 overflow-y-auto pr-1">
-                      {ingredients.map((ing, idx) => (
-                        <div key={idx} className="flex items-center justify-between text-2xs p-1.5 rounded-lg bg-slate-50/80 dark:bg-slate-800/40 border border-slate-100 dark:border-slate-800">
-                          <span className="text-slate-700 dark:text-slate-300 font-medium">
-                            {ing.ingredientName}
-                          </span>
-                          <div className="flex items-center gap-2 font-mono">
-                            <span className="text-slate-500">{ing.quantityRequired} {normalizeUnitSymbol(ing.unit) || ing.unit}</span>
-                            <span className="font-bold text-slate-900 dark:text-slate-100">{formatNPR(ing.totalCost)}</span>
+                      {ingredients.map((ing, idx) => {
+                        const unitMissing = Boolean(ing.uomMissing || !normalizeUnitSymbol(ing.unit));
+                        return (
+                          <div
+                            key={idx}
+                            className={`flex items-center justify-between text-2xs p-1.5 rounded-lg border ${
+                              unitMissing
+                                ? 'bg-amber-50/70 dark:bg-amber-950/30 border-amber-200 dark:border-amber-800'
+                                : 'bg-slate-50/80 dark:bg-slate-800/40 border-slate-100 dark:border-slate-800'
+                            }`}
+                          >
+                            <div className="flex items-center gap-1 min-w-0">
+                              {ing.ingredientType === 'sub_recipe' && (
+                                <span className="px-1 py-0.5 rounded bg-purple-100 dark:bg-purple-950 text-purple-700 dark:text-purple-300 text-3xs font-bold uppercase shrink-0">
+                                  Prep
+                                </span>
+                              )}
+                              {ing.prepStage && (
+                                <span className="px-1 py-0.5 rounded bg-indigo-100 dark:bg-indigo-950 text-indigo-700 dark:text-indigo-300 text-3xs font-bold uppercase shrink-0">
+                                  {ing.prepStage}
+                                </span>
+                              )}
+                              <span className="text-slate-700 dark:text-slate-300 font-medium truncate">
+                                {ing.ingredientName}
+                              </span>
+                            </div>
+                            <div className="flex items-center gap-2 font-mono shrink-0">
+                              {unitMissing ? (
+                                <span className="text-amber-700 dark:text-amber-300 font-bold">
+                                  {ing.quantityRequired} ⚠ Missing UOM
+                                </span>
+                              ) : (
+                                <span className="text-slate-500">{ing.quantityRequired} {normalizeUnitSymbol(ing.unit) || ing.unit}</span>
+                              )}
+                              <span className="font-bold text-slate-900 dark:text-slate-100">{formatNPR(ing.totalCost)}</span>
+                            </div>
                           </div>
-                        </div>
-                      ))}
+                        );
+                      })}
                     </div>
                   )}
                 </div>
@@ -893,20 +1424,32 @@ export const RecipesView: React.FC = () => {
         })}
       </div>
 
-      {/* Edit Recipe BOM Modal */}
-      {isEditModalOpen && selectedProduct && (
+      {/* Edit Recipe BOM Modal (Menu Dish OR Prep / Sub-Recipe) */}
+      {isEditModalOpen && (editingMode === 'sub_recipe' || selectedProduct) && (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-xs">
           <div className="bg-white dark:bg-slate-900 rounded-2xl max-w-3xl w-full border border-slate-200 dark:border-slate-800 shadow-xl overflow-hidden animate-in fade-in zoom-in-95 duration-150 flex flex-col max-h-[92vh]">
             <div className="p-4 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between bg-slate-50 dark:bg-slate-800/40">
               <div>
                 <h3 className="text-sm font-bold text-slate-900 dark:text-slate-100 flex items-center gap-2">
-                  <ChefHat className="w-4 h-4 text-blue-600" />
-                  <span>Recipe BOM &amp; Costing: {selectedProduct.name}</span>
+                  {editingMode === 'sub_recipe' ? (
+                    <Layers className="w-4 h-4 text-purple-600" />
+                  ) : (
+                    <ChefHat className="w-4 h-4 text-blue-600" />
+                  )}
+                  <span>
+                    {editingMode === 'sub_recipe'
+                      ? selectedSubRecipe
+                        ? `Prep / Sub-Recipe: ${selectedSubRecipe.name}`
+                        : 'New Prep / Sub-Recipe'
+                      : `Recipe BOM & Costing: ${selectedProduct?.name}`}
+                  </span>
                 </h3>
                 <p className="text-3xs text-slate-500 mt-0.5">
-                  Menu Selling Price: {formatNPR(modalSellingPrice)}
-                  {selectedProduct.previousPrice ? ` (Previous: ${formatNPR(selectedProduct.previousPrice)})` : ''}
-                  {' '}• VAT: {selectedProduct.taxRatePercent ?? 13}%
+                  {editingMode === 'sub_recipe'
+                    ? 'Internal batch prep (hidden from POS menu, linkable inside finished dishes)'
+                    : `Menu Selling Price: ${formatNPR(modalSellingPrice)}${
+                        selectedProduct?.previousPrice ? ` (Previous: ${formatNPR(selectedProduct.previousPrice)})` : ''
+                      } • VAT: ${selectedProduct?.taxRatePercent ?? 13}%`}
                 </p>
               </div>
               <button
@@ -919,99 +1462,158 @@ export const RecipesView: React.FC = () => {
             </div>
 
             <div className="p-4 overflow-y-auto flex-1 space-y-4">
-              {/* Portion Variants Switcher (Standard vs Half / Custom) */}
-              <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-slate-100 dark:border-slate-800">
-                <div className="flex items-center gap-1.5 flex-wrap">
-                  <button
-                    type="button"
-                    onClick={() => setActivePortionTab('standard')}
-                    className={`px-3 py-1 rounded-lg text-xs font-bold cursor-pointer transition-colors ${
-                      activePortionTab === 'standard'
-                        ? 'bg-blue-600 text-white'
-                        : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
-                    }`}
-                  >
-                    Standard ({activeRecipe.length})
-                  </button>
-                  {portionRecipes.map(pr => (
-                    <div key={pr.id} className="inline-flex items-center gap-1">
-                      <button
-                        type="button"
-                        onClick={() => setActivePortionTab(pr.id)}
-                        className={`px-3 py-1 rounded-lg text-xs font-bold cursor-pointer transition-colors ${
-                          activePortionTab === pr.id
-                            ? 'bg-indigo-600 text-white'
-                            : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
-                        }`}
-                      >
-                        {pr.portionName} ({pr.ingredients.length})
-                      </button>
-                      {activePortionTab === pr.id && (
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setPortionRecipes(prev => prev.filter(p => p.id !== pr.id));
-                            setActivePortionTab('standard');
-                          }}
-                          className="p-1 text-rose-500 hover:bg-rose-50 rounded cursor-pointer"
-                          title="Remove this portion variant"
-                        >
-                          <Trash2 className="w-3 h-3" />
-                        </button>
-                      )}
-                    </div>
-                  ))}
-                </div>
-
-                <button
-                  type="button"
-                  onClick={handleAddHalfPortionVariant}
-                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-800 text-3xs font-bold hover:bg-indigo-100 cursor-pointer"
-                >
-                  <Copy className="w-3 h-3" />
-                  <span>+ Half / Portion Variant (50%)</span>
-                </button>
-              </div>
-
-              {activePortionTab !== 'standard' && currentPortionObj && (
-                <div className="grid grid-cols-2 gap-3 p-2.5 rounded-xl bg-indigo-50/50 dark:bg-indigo-950/30 border border-indigo-200/70 dark:border-indigo-800/60 text-xs">
-                  <div>
-                    <label className="block text-3xs font-bold text-indigo-700 dark:text-indigo-300 uppercase mb-1">
-                      Portion Label
+              {/* Sub-Recipe Metadata & Batch Yield Header OR Dish Portion Switcher */}
+              {editingMode === 'sub_recipe' ? (
+                <div className="grid grid-cols-1 sm:grid-cols-12 gap-3 p-3 rounded-xl bg-purple-50/60 dark:bg-purple-950/30 border border-purple-200/80 dark:border-purple-800/70 text-xs">
+                  <div className="sm:col-span-5">
+                    <label className="block text-3xs font-bold text-purple-800 dark:text-purple-300 uppercase mb-1">
+                      Prep Recipe Name
                     </label>
                     <input
                       type="text"
-                      value={currentPortionObj.portionName}
-                      onChange={(e) =>
-                        setPortionRecipes(prev =>
-                          prev.map(pr => (pr.id === currentPortionObj.id ? { ...pr, portionName: e.target.value } : pr))
-                        )
-                      }
-                      className="w-full px-2.5 py-1 rounded-lg border border-indigo-200 dark:border-indigo-700 bg-white dark:bg-slate-900 font-semibold"
+                      value={subRecipeName}
+                      onChange={e => setSubRecipeName(e.target.value)}
+                      placeholder="e.g. Pizza Dough, Momo Filling"
+                      className="w-full px-2.5 py-1.5 rounded-lg border border-purple-200 dark:border-purple-700 bg-white dark:bg-slate-900 font-semibold"
                     />
                   </div>
-                  <div>
-                    <label className="block text-3xs font-bold text-indigo-700 dark:text-indigo-300 uppercase mb-1">
-                      Portion Selling Price (NPR)
+                  <div className="sm:col-span-3">
+                    <label className="block text-3xs font-bold text-purple-800 dark:text-purple-300 uppercase mb-1">
+                      Category
+                    </label>
+                    <input
+                      type="text"
+                      value={subRecipeCategory}
+                      onChange={e => setSubRecipeCategory(e.target.value)}
+                      placeholder="Prep & Sub-Recipes"
+                      className="w-full px-2.5 py-1.5 rounded-lg border border-purple-200 dark:border-purple-700 bg-white dark:bg-slate-900 font-medium"
+                    />
+                  </div>
+                  <div className="sm:col-span-2">
+                    <label className="block text-3xs font-bold text-purple-800 dark:text-purple-300 uppercase mb-1">
+                      Batch Yield Qty
                     </label>
                     <input
                       type="number"
-                      min="0"
                       step="any"
-                      value={currentPortionObj.price ?? ''}
-                      onChange={(e) =>
-                        setPortionRecipes(prev =>
-                          prev.map(pr =>
-                            pr.id === currentPortionObj.id
-                              ? { ...pr, price: parseFloat(e.target.value) || 0 }
-                              : pr
-                          )
-                        )
-                      }
-                      className="w-full px-2.5 py-1 rounded-lg border border-indigo-200 dark:border-indigo-700 bg-white dark:bg-slate-900 font-mono font-bold text-right"
+                      min="0"
+                      value={subRecipeYieldQty}
+                      onChange={e => setSubRecipeYieldQty(parseFloat(e.target.value) || 0)}
+                      className="w-full px-2.5 py-1.5 rounded-lg border border-purple-200 dark:border-purple-700 bg-white dark:bg-slate-900 font-mono font-bold text-right"
                     />
                   </div>
+                  <div className="sm:col-span-2">
+                    <label className="block text-3xs font-bold text-purple-800 dark:text-purple-300 uppercase mb-1">
+                      Yield Unit
+                    </label>
+                    <select
+                      value={subRecipeYieldUnit}
+                      onChange={e => setSubRecipeYieldUnit(e.target.value)}
+                      className="w-full px-2 py-1.5 rounded-lg border border-purple-200 dark:border-purple-700 bg-white dark:bg-slate-900 font-semibold"
+                    >
+                      {COMMON_CUSTOM_UNITS.map(u => (
+                        <option key={u} value={u}>{u}</option>
+                      ))}
+                    </select>
+                  </div>
                 </div>
+              ) : (
+                <>
+                  {/* Portion Variants Switcher (Standard vs Half / Custom) */}
+                  <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-slate-100 dark:border-slate-800">
+                    <div className="flex items-center gap-1.5 flex-wrap">
+                      <button
+                        type="button"
+                        onClick={() => setActivePortionTab('standard')}
+                        className={`px-3 py-1 rounded-lg text-xs font-bold cursor-pointer transition-colors ${
+                          activePortionTab === 'standard'
+                            ? 'bg-blue-600 text-white'
+                            : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
+                        }`}
+                      >
+                        Standard ({activeRecipe.length})
+                      </button>
+                      {portionRecipes.map(pr => (
+                        <div key={pr.id} className="inline-flex items-center gap-1">
+                          <button
+                            type="button"
+                            onClick={() => setActivePortionTab(pr.id)}
+                            className={`px-3 py-1 rounded-lg text-xs font-bold cursor-pointer transition-colors ${
+                              activePortionTab === pr.id
+                                ? 'bg-indigo-600 text-white'
+                                : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
+                            }`}
+                          >
+                            {pr.portionName} ({pr.ingredients.length})
+                          </button>
+                          {activePortionTab === pr.id && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setPortionRecipes(prev => prev.filter(p => p.id !== pr.id));
+                                setActivePortionTab('standard');
+                              }}
+                              className="p-1 text-rose-500 hover:bg-rose-50 rounded cursor-pointer"
+                              title="Remove this portion variant"
+                            >
+                              <Trash2 className="w-3 h-3" />
+                            </button>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+
+                    <button
+                      type="button"
+                      onClick={handleAddHalfPortionVariant}
+                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-800 text-3xs font-bold hover:bg-indigo-100 cursor-pointer"
+                    >
+                      <Copy className="w-3 h-3" />
+                      <span>+ Half / Portion Variant (50%)</span>
+                    </button>
+                  </div>
+
+                  {activePortionTab !== 'standard' && currentPortionObj && (
+                    <div className="grid grid-cols-2 gap-3 p-2.5 rounded-xl bg-indigo-50/50 dark:bg-indigo-950/30 border border-indigo-200/70 dark:border-indigo-800/60 text-xs">
+                      <div>
+                        <label className="block text-3xs font-bold text-indigo-700 dark:text-indigo-300 uppercase mb-1">
+                          Portion Label
+                        </label>
+                        <input
+                          type="text"
+                          value={currentPortionObj.portionName}
+                          onChange={(e) =>
+                            setPortionRecipes(prev =>
+                              prev.map(pr => (pr.id === currentPortionObj.id ? { ...pr, portionName: e.target.value } : pr))
+                            )
+                          }
+                          className="w-full px-2.5 py-1 rounded-lg border border-indigo-200 dark:border-indigo-700 bg-white dark:bg-slate-900 font-semibold"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-3xs font-bold text-indigo-700 dark:text-indigo-300 uppercase mb-1">
+                          Portion Selling Price (NPR)
+                        </label>
+                        <input
+                          type="number"
+                          min="0"
+                          step="any"
+                          value={currentPortionObj.price ?? ''}
+                          onChange={(e) =>
+                            setPortionRecipes(prev =>
+                              prev.map(pr =>
+                                pr.id === currentPortionObj.id
+                                  ? { ...pr, price: parseFloat(e.target.value) || 0 }
+                                  : pr
+                              )
+                            )
+                          }
+                          className="w-full px-2.5 py-1 rounded-lg border border-indigo-200 dark:border-indigo-700 bg-white dark:bg-slate-900 font-mono font-bold text-right"
+                        />
+                      </div>
+                    </div>
+                  )}
+                </>
               )}
 
               <div className="flex items-center justify-between">
@@ -1030,14 +1632,14 @@ export const RecipesView: React.FC = () => {
 
               {ingredientCatalog.length === 0 && (
                 <div className="px-3 py-2 rounded-xl bg-amber-50 dark:bg-amber-950/40 border border-amber-200/70 dark:border-amber-800/60 text-2xs text-amber-800 dark:text-amber-300">
-                  No saved ingredients yet — type an ingredient name below and save. It will automatically be added to your reusable Pantry Ingredients dropdown across all menus.
+                  No saved ingredients yet — type an ingredient name below and save. Items with a valid UOM will be added to your reusable Pantry Ingredients dropdown across all menus.
                 </div>
               )}
 
               {displayedIngredients.length === 0 ? (
                 <div className="p-8 text-center border-2 border-dashed border-slate-200 dark:border-slate-800 rounded-xl space-y-2">
                   <Scale className="w-8 h-8 mx-auto text-slate-400" />
-                  <p className="text-xs text-slate-600 dark:text-slate-400 font-medium">No ingredients added to this portion yet.</p>
+                  <p className="text-xs text-slate-600 dark:text-slate-400 font-medium">No ingredients added yet.</p>
                   <button
                     type="button"
                     onClick={handleAddIngredientRow}
@@ -1049,152 +1651,238 @@ export const RecipesView: React.FC = () => {
               ) : (
                 <div className="space-y-2">
                   <div className="grid grid-cols-12 gap-2 px-2 text-3xs font-bold uppercase text-slate-400">
-                    <span className="col-span-5">Ingredient (Stock Unit)</span>
+                    <span className="col-span-5">Ingredient / Prep Recipe</span>
                     <span className="col-span-2 text-right">Qty Used</span>
                     <span className="col-span-2 text-center">UOM</span>
                     <span className="col-span-2 text-right">Line Cost</span>
                     <span className="col-span-1"></span>
                   </div>
                   {displayedIngredients.map((row, idx) => {
-                    const matchedRaw = row.ingredientId
-                      ? rawIngredients.find(r => r.id === row.ingredientId)
-                      : undefined;
-                    const unitOptions = matchedRaw
+                    const matchedSub =
+                      row.ingredientType === 'sub_recipe' && row.ingredientId
+                        ? masterRecipesById.get(row.ingredientId)
+                        : undefined;
+                    const matchedRaw =
+                      !matchedSub && row.ingredientId
+                        ? rawIngredients.find(r => r.id === row.ingredientId)
+                        : undefined;
+                    const baseOptions = matchedSub
+                      ? Array.from(new Set([matchedSub.yieldUnit, ...getCompatibleRecipeUnits(matchedSub.yieldUnit), ...COMMON_CUSTOM_UNITS])).filter(Boolean)
+                      : matchedRaw
                       ? getCompatibleRecipeUnits(matchedRaw.unit)
                       : COMMON_CUSTOM_UNITS;
-                    const normalizedRowUnit = normalizeUnitSymbol(row.unit) || row.unit;
+                    const normalizedRowUnit = normalizeUnitSymbol(row.unit) || row.unit || '';
+                    const isRowUomMissing = Boolean(row.uomMissing || !normalizedRowUnit);
+                    const unitOptions = normalizedRowUnit && !baseOptions.includes(normalizedRowUnit)
+                      ? [normalizedRowUnit, ...baseOptions]
+                      : baseOptions;
 
                     return (
-                      <div key={`${activePortionTab}-${idx}`} className="grid grid-cols-12 items-center gap-2 p-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/40">
-                        {/* Unified searchable ingredient dropdown & deduplicating input */}
-                        <div className="col-span-5">
-                          <IngredientCombobox
-                            value={row.ingredientName}
-                            linkedId={row.ingredientId}
-                            options={ingredientCatalog}
-                            autoOpen={lastAddedRowIdx === idx}
-                            onSelectExisting={(opt) => handleSelectCatalogIngredient(idx, opt)}
-                            onTypeName={(name) => handleTypedIngredientNameChange(idx, name)}
-                          />
+                      <div
+                        key={`${activePortionTab}-${idx}`}
+                        className={`p-2 rounded-xl border space-y-1.5 ${
+                          isRowUomMissing
+                            ? 'border-amber-300 dark:border-amber-700 bg-amber-50/50 dark:bg-amber-950/20'
+                            : 'border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/40'
+                        }`}
+                      >
+                        <div className="grid grid-cols-12 items-center gap-2">
+                          {/* Unified searchable ingredient dropdown & deduplicating input */}
+                          <div className="col-span-5">
+                            <IngredientCombobox
+                              value={row.ingredientName}
+                              linkedId={row.ingredientId}
+                              options={ingredientCatalog}
+                              autoOpen={lastAddedRowIdx === idx}
+                              onSelectExisting={(opt) => handleSelectCatalogIngredient(idx, opt)}
+                              onTypeName={(name) => handleTypedIngredientNameChange(idx, name)}
+                            />
+                          </div>
+
+                          {/* Quantity input */}
+                          <div className="col-span-2">
+                            <input
+                              type="number"
+                              step="any"
+                              min="0"
+                              value={row.quantityRequired}
+                              onChange={(e) => handleQuantityChange(idx, parseFloat(e.target.value) || 0)}
+                              className="w-full text-xs p-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 text-right font-mono"
+                            />
+                          </div>
+
+                          {/* Compatible UOM Switcher — NEVER silently fills blank UOM! */}
+                          <div className="col-span-2">
+                            <select
+                              value={isRowUomMissing ? '' : normalizedRowUnit}
+                              onChange={(e) => handleUnitChange(idx, e.target.value)}
+                              className={`w-full text-xs p-1.5 rounded-lg border font-semibold ${
+                                isRowUomMissing
+                                  ? 'border-amber-400 dark:border-amber-600 bg-amber-50 dark:bg-amber-950 text-amber-800 dark:text-amber-200'
+                                  : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100'
+                              }`}
+                            >
+                              {isRowUomMissing && (
+                                <option value="">-- Missing UOM --</option>
+                              )}
+                              {unitOptions.map(u => (
+                                <option key={u} value={u}>{u}</option>
+                              ))}
+                            </select>
+                          </div>
+
+                          {/* Editable Line Total Cost (auto-derives Cost/Unit!) */}
+                          <div className="col-span-2">
+                            <input
+                              type="number"
+                              step="any"
+                              min="0"
+                              value={Number(Number(row.totalCost || 0).toFixed(2))}
+                              onChange={(e) => handleLineCostChange(idx, parseFloat(e.target.value) || 0)}
+                              title={`Unit cost: ${formatNPR(row.costPerUnit || 0)}/${normalizedRowUnit || '?'}`}
+                              className="w-full text-xs p-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 text-right font-mono font-bold"
+                            />
+                          </div>
+
+                          {/* Delete */}
+                          <div className="col-span-1 flex justify-end">
+                            <button
+                              type="button"
+                              onClick={() => handleRemoveIngredientRow(idx)}
+                              className="p-1.5 rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/40 cursor-pointer"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
                         </div>
 
-                        {/* Quantity input */}
-                        <div className="col-span-2">
-                          <input
-                            type="number"
-                            step="any"
-                            min="0"
-                            value={row.quantityRequired}
-                            onChange={(e) => handleQuantityChange(idx, parseFloat(e.target.value) || 0)}
-                            className="w-full text-xs p-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 text-right font-mono"
-                          />
-                        </div>
-
-                        {/* Compatible UOM Switcher */}
-                        <div className="col-span-2">
-                          <select
-                            value={unitOptions.includes(normalizedRowUnit) ? normalizedRowUnit : unitOptions[0]}
-                            onChange={(e) => handleUnitChange(idx, e.target.value)}
-                            className="w-full text-xs p-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 font-semibold"
-                          >
-                            {unitOptions.map(u => (
-                              <option key={u} value={u}>{u}</option>
-                            ))}
-                          </select>
-                        </div>
-
-                        {/* Editable Line Total Cost (auto-derives Cost/Unit!) */}
-                        <div className="col-span-2">
-                          <input
-                            type="number"
-                            step="any"
-                            min="0"
-                            value={Number(Number(row.totalCost || 0).toFixed(2))}
-                            onChange={(e) => handleLineCostChange(idx, parseFloat(e.target.value) || 0)}
-                            title={`Unit cost: ${formatNPR(row.costPerUnit || 0)}/${normalizedRowUnit}`}
-                            className="w-full text-xs p-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 text-right font-mono font-bold"
-                          />
-                        </div>
-
-                        {/* Delete */}
-                        <div className="col-span-1 flex justify-end">
-                          <button
-                            type="button"
-                            onClick={() => handleRemoveIngredientRow(idx)}
-                            className="p-1.5 rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/40 cursor-pointer"
-                          >
-                            <Trash2 className="w-3.5 h-3.5" />
-                          </button>
-                        </div>
+                        {(row.prepStage || row.ingredientType === 'sub_recipe' || isRowUomMissing || (!row.ingredientId && row.ingredientName.trim())) && (
+                          <div className="flex items-center gap-2 flex-wrap px-1 text-3xs">
+                            {row.prepStage && (
+                              <span className="px-1.5 py-0.5 rounded bg-indigo-100 dark:bg-indigo-950 text-indigo-700 dark:text-indigo-300 font-bold uppercase">
+                                Stage: {row.prepStage}
+                              </span>
+                            )}
+                            {row.ingredientType === 'sub_recipe' && (
+                              <span className="px-1.5 py-0.5 rounded bg-purple-100 dark:bg-purple-950 text-purple-700 dark:text-purple-300 font-bold">
+                                Prep / Sub-Recipe{matchedSub ? ` (Yield: ${matchedSub.yieldQuantity} ${matchedSub.yieldUnit}${matchedSub.yieldMissing ? ' ⚠ Missing' : ''})` : ''}
+                              </span>
+                            )}
+                            {isRowUomMissing && (
+                              <span className="text-amber-700 dark:text-amber-300 font-semibold flex items-center gap-1">
+                                <AlertTriangle className="w-3 h-3 shrink-0" />
+                                <span>Missing UOM — auto stock deduction paused until unit is selected</span>
+                              </span>
+                            )}
+                          </div>
+                        )}
                       </div>
                     );
                   })}
                 </div>
               )}
 
-              {/* Target Food Cost % & Suggested Selling Price Calculator */}
-              <div className="p-3.5 rounded-2xl bg-blue-50/70 dark:bg-blue-950/40 border border-blue-200/70 dark:border-blue-800 space-y-3">
-                <div className="flex flex-wrap items-center justify-between gap-3">
+              {/* Footer Margin / Batch Yield Calculator */}
+              {editingMode === 'sub_recipe' ? (
+                <div className="p-3.5 rounded-2xl bg-purple-50/70 dark:bg-purple-950/30 border border-purple-200/70 dark:border-purple-800 flex flex-wrap items-center justify-between gap-3">
                   <div>
-                    <span className="text-3xs font-bold text-blue-900 dark:text-blue-300 uppercase tracking-wider flex items-center gap-1">
+                    <span className="text-3xs font-bold text-purple-900 dark:text-purple-300 uppercase tracking-wider flex items-center gap-1">
                       <Calculator className="w-3.5 h-3.5" />
-                      <span>Cost &amp; Target Margin Calculator</span>
+                      <span>Batch Cost &amp; Yield Summary</span>
                     </span>
-                    <div className="flex items-baseline gap-4 mt-1">
+                    <div className="flex items-baseline gap-5 mt-1">
                       <div>
-                        <span className="text-3xs text-slate-500 block">Total Recipe Cost</span>
-                        <span className="text-lg font-black text-blue-700 dark:text-blue-300 font-mono">
+                        <span className="text-3xs text-slate-500 block">Total Batch Cost</span>
+                        <span className="text-lg font-black text-purple-700 dark:text-purple-300 font-mono">
                           {formatNPR(totalRecipeCost)}
                         </span>
                       </div>
                       <div>
-                        <span className="text-3xs text-slate-500 block">Actual Food Cost %</span>
+                        <span className="text-3xs text-slate-500 block">Cost per {subRecipeYieldUnit || 'unit'}</span>
                         <span className="text-lg font-black text-slate-900 dark:text-slate-100 font-mono">
-                          {activeSellingRate > 0 ? Math.round((totalRecipeCost / activeSellingRate) * 100) : 0}%
+                          {formatNPR(subRecipeYieldQty > 0 ? totalRecipeCost / subRecipeYieldQty : totalRecipeCost)}
                         </span>
                       </div>
                     </div>
                   </div>
-
-                  <div className="flex items-center gap-2">
-                    <label className="text-3xs font-bold text-blue-900 dark:text-blue-300 uppercase">
-                      Target FC %:
-                    </label>
-                    <input
-                      type="number"
-                      min="1"
-                      max="95"
-                      value={targetFoodCostPct}
-                      onChange={(e) => setTargetFoodCostPct(Math.max(1, Math.min(95, parseFloat(e.target.value) || 32)))}
-                      className="w-16 p-1.5 text-xs font-mono font-bold text-right rounded-lg border border-blue-300 dark:border-blue-700 bg-white dark:bg-slate-900"
-                    />
-                  </div>
+                  {selectedSubRecipe && (
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        await deleteMasterRecipe(selectedSubRecipe.id);
+                        setIsEditModalOpen(false);
+                      }}
+                      className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl bg-rose-50 dark:bg-rose-950/60 text-rose-700 dark:text-rose-300 border border-rose-200 dark:border-rose-800 text-xs font-bold hover:bg-rose-100 cursor-pointer"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                      <span>Delete Prep Recipe</span>
+                    </button>
+                  )}
                 </div>
-
-                {totalRecipeCost > 0 && (
-                  <div className="pt-2.5 border-t border-blue-200/60 dark:border-blue-800/60 flex flex-wrap items-center justify-between gap-3 text-2xs">
-                    <div className="flex flex-wrap items-center gap-3 font-mono text-slate-700 dark:text-slate-300">
-                      <span>Pre-Tax: <strong>{formatNPR(suggestedPricing.preTaxPrice)}</strong></span>
-                      <span>+ VAT ({selectedProduct.taxRatePercent ?? 13}%): <strong>{formatNPR(suggestedPricing.vatAmount)}</strong></span>
-                      <span>Total: <strong>{formatNPR(suggestedPricing.totalWithVat)}</strong></span>
-                      <span className="text-blue-700 dark:text-blue-300 font-bold">
-                        Rounded: {formatNPR(suggestedPricing.roundedPrice)}
+              ) : (
+                <div className="p-3.5 rounded-2xl bg-blue-50/70 dark:bg-blue-950/40 border border-blue-200/70 dark:border-blue-800 space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <div>
+                      <span className="text-3xs font-bold text-blue-900 dark:text-blue-300 uppercase tracking-wider flex items-center gap-1">
+                        <Calculator className="w-3.5 h-3.5" />
+                        <span>Cost &amp; Target Margin Calculator</span>
                       </span>
+                      <div className="flex items-baseline gap-4 mt-1">
+                        <div>
+                          <span className="text-3xs text-slate-500 block">Total Recipe Cost</span>
+                          <span className="text-lg font-black text-blue-700 dark:text-blue-300 font-mono">
+                            {formatNPR(totalRecipeCost)}
+                          </span>
+                        </div>
+                        <div>
+                          <span className="text-3xs text-slate-500 block">Actual Food Cost %</span>
+                          <span className="text-lg font-black text-slate-900 dark:text-slate-100 font-mono">
+                            {activeSellingRate > 0 ? Math.round((totalRecipeCost / activeSellingRate) * 100) : 0}%
+                          </span>
+                        </div>
+                      </div>
                     </div>
 
-                    {suggestedPricing.roundedPrice > 0 && suggestedPricing.roundedPrice !== activeSellingRate && (
-                      <button
-                        type="button"
-                        onClick={handleApplySuggestedPrice}
-                        className="px-2.5 py-1 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-3xs font-bold cursor-pointer flex items-center gap-1"
-                      >
-                        <CheckCircle2 className="w-3 h-3" />
-                        <span>Apply {formatNPR(suggestedPricing.roundedPrice)}</span>
-                      </button>
-                    )}
+                    <div className="flex items-center gap-2">
+                      <label className="text-3xs font-bold text-blue-900 dark:text-blue-300 uppercase">
+                        Target FC %:
+                      </label>
+                      <input
+                        type="number"
+                        min="1"
+                        max="95"
+                        value={targetFoodCostPct}
+                        onChange={(e) => setTargetFoodCostPct(Math.max(1, Math.min(95, parseFloat(e.target.value) || 32)))}
+                        className="w-16 p-1.5 text-xs font-mono font-bold text-right rounded-lg border border-blue-300 dark:border-blue-700 bg-white dark:bg-slate-900"
+                      />
+                    </div>
                   </div>
-                )}
-              </div>
+
+                  {totalRecipeCost > 0 && selectedProduct && (
+                    <div className="pt-2.5 border-t border-blue-200/60 dark:border-blue-800/60 flex flex-wrap items-center justify-between gap-3 text-2xs">
+                      <div className="flex flex-wrap items-center gap-3 font-mono text-slate-700 dark:text-slate-300">
+                        <span>Pre-Tax: <strong>{formatNPR(suggestedPricing.preTaxPrice)}</strong></span>
+                        <span>+ VAT ({selectedProduct.taxRatePercent ?? 13}%): <strong>{formatNPR(suggestedPricing.vatAmount)}</strong></span>
+                        <span>Total: <strong>{formatNPR(suggestedPricing.totalWithVat)}</strong></span>
+                        <span className="text-blue-700 dark:text-blue-300 font-bold">
+                          Rounded: {formatNPR(suggestedPricing.roundedPrice)}
+                        </span>
+                      </div>
+
+                      {suggestedPricing.roundedPrice > 0 && suggestedPricing.roundedPrice !== activeSellingRate && (
+                        <button
+                          type="button"
+                          onClick={handleApplySuggestedPrice}
+                          className="px-2.5 py-1 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-3xs font-bold cursor-pointer flex items-center gap-1"
+                        >
+                          <CheckCircle2 className="w-3 h-3" />
+                          <span>Apply {formatNPR(suggestedPricing.roundedPrice)}</span>
+                        </button>
+                      )}
+                    </div>
+                  )}
+                </div>
+              )}
             </div>
 
             <div className="p-4 border-t border-slate-200 dark:border-slate-800 flex items-center justify-end gap-2 bg-slate-50 dark:bg-slate-800/40">
@@ -1208,9 +1896,10 @@ export const RecipesView: React.FC = () => {
               <button
                 type="button"
                 onClick={handleSaveRecipe}
-                className="px-4 py-1.5 text-xs font-bold bg-blue-600 hover:bg-blue-700 text-white rounded-xl shadow-xs cursor-pointer transition-all active:scale-95"
+                disabled={editingMode === 'sub_recipe' && !subRecipeName.trim()}
+                className="px-4 py-1.5 text-xs font-bold bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white rounded-xl shadow-xs cursor-pointer transition-all active:scale-95"
               >
-                Save Recipe BOM
+                {editingMode === 'sub_recipe' ? 'Save Prep / Sub-Recipe' : 'Save Recipe BOM'}
               </button>
             </div>
           </div>

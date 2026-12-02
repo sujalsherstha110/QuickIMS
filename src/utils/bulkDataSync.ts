@@ -1,13 +1,15 @@
 import * as XLSX from 'xlsx';
-import { Product, RecipeIngredient, StockItem } from '../types';
+import { KitchenMasterRecipe, Product, RecipeIngredient, StockItem } from '../types';
 import {
   computeRecipeUnitCostFromStock,
   computeStockUnitCostFromRecipeLine,
+  getUnitConversionFactor,
   normalizeUnitSymbol
 } from './recipeUnitConversion';
 
 export type StockQtyPolicy = 'keep' | 'add' | 'overwrite';
 export type RecipeSyncMode = 'replace_listed_dishes' | 'append_ingredients';
+export type UnpricedCardMode = 'sub_recipe' | 'menu_draft';
 
 export interface ParsedMenuRow {
   rowIndex: number;
@@ -26,6 +28,7 @@ export interface ParsedMenuRow {
   taxRatePercent?: number;
   isTaxInclusive?: boolean;
   preserveExistingClassification?: boolean;
+  isDraftNoPrice?: boolean;
 }
 
 export interface ParsedStockRow {
@@ -48,15 +51,35 @@ export interface ParsedRecipeRow {
   dishId?: string;
   dishSku?: string;
   dishName: string;
+  dishCategory?: string;
+  sheetName?: string;
+  prepStage?: string;
   ingredientId?: string;
   ingredientSku?: string;
   ingredientName: string;
   ingredientCategory?: string;
   ingredientUnit?: string;
+  uomMissing?: boolean;
   ingredientCostPrice?: number;
   lineTotalCost?: number;
   quantityRequired: number;
   targetFoodCostPercent?: number;
+  yieldQuantity?: number;
+  yieldUnit?: string;
+  recipeTypeHint?: 'menu_dish' | 'sub_recipe';
+}
+
+export interface ParsedRecipeCardMeta {
+  dishName: string;
+  sheetName?: string;
+  category?: string;
+  rowIndex: number;
+  hasSellingPrice: boolean;
+  sellingPrice?: number;
+  targetFoodCostPercent?: number;
+  yieldQuantity?: number;
+  yieldUnit?: string;
+  suggestedKind: 'menu_dish' | 'sub_recipe';
 }
 
 export interface ParsedBulkWorkbook {
@@ -64,6 +87,7 @@ export interface ParsedBulkWorkbook {
   menuRows: ParsedMenuRow[];
   stockRows: ParsedStockRow[];
   recipeRows: ParsedRecipeRow[];
+  recipeCardMeta: Record<string, ParsedRecipeCardMeta>;
   detectedSheets: string[];
   warnings: string[];
 }
@@ -75,6 +99,7 @@ export interface PlannedMenuAction {
   changedFields: string[];
   payload?: Omit<Product, 'id' | 'createdAt' | 'updatedAt'>;
   updatePatch?: Partial<Product>;
+  warnings?: string[];
 }
 
 export interface PlannedStockAction {
@@ -91,6 +116,9 @@ export interface PlannedDishRecipeAction {
   dishName: string;
   dishSku?: string;
   isNewDishFromFile?: boolean;
+  isUnpricedCard?: boolean;
+  unpricedKey?: string;
+  sourceCategory?: string;
   action: 'update' | 'unchanged' | 'warning';
   previousCount: number;
   nextIngredients: RecipeIngredient[];
@@ -100,11 +128,34 @@ export interface PlannedDishRecipeAction {
   warnings: string[];
 }
 
+export interface PlannedSubRecipeAction {
+  recipeId: string;
+  name: string;
+  category: string;
+  unpricedKey: string;
+  sourceSheet?: string;
+  action: 'create' | 'update' | 'unchanged';
+  existingRecipe?: KitchenMasterRecipe;
+  yieldQuantity: number;
+  yieldUnit: string;
+  yieldMissing: boolean;
+  targetFoodCostPercent?: number;
+  nextIngredients: RecipeIngredient[];
+  nextTotalCost: number;
+  costPerYieldUnit: number;
+  autoCreatedIngredientNames: string[];
+  warnings: string[];
+  needsReview: boolean;
+  payload?: Omit<KitchenMasterRecipe, 'id' | 'createdAt' | 'updatedAt'> & { id?: string };
+  updatePatch?: Partial<KitchenMasterRecipe>;
+}
+
 export interface BulkSyncPlan {
   menuActions: PlannedMenuAction[];
   stockActions: PlannedStockAction[];
   autoCreatedStocks: Omit<StockItem, 'id' | 'createdAt' | 'updatedAt'>[];
   recipeActions: PlannedDishRecipeAction[];
+  subRecipeActions: PlannedSubRecipeAction[];
   recipeWarnings: string[];
   summary: {
     menuCreate: number;
@@ -116,6 +167,9 @@ export interface BulkSyncPlan {
     autoCreateIngredients: number;
     recipeDishesUpdated: number;
     recipeDishesUnchanged: number;
+    subRecipeCreate: number;
+    subRecipeUpdate: number;
+    subRecipeUnchanged: number;
     warningsCount: number;
   };
 }
@@ -385,12 +439,15 @@ const parseStockObjects = (objects: Record<string, any>[]): ParsedStockRow[] => 
   return out;
 };
 
-const parseRecipeObjects = (objects: Record<string, any>[]): ParsedRecipeRow[] => {
+const parseRecipeObjects = (objects: Record<string, any>[], sheetName?: string): ParsedRecipeRow[] => {
   const out: ParsedRecipeRow[] = [];
+  const sheetCategory = sheetName ? isMeaningfulSheetCategory(sheetName) : undefined;
   objects.forEach((raw, idx) => {
-    const dishName = String(pickVal(raw, ['DishName', 'MenuItem', 'MenuName', 'Dish', 'ProductName', 'RecipeFor']) || '').trim();
+    const dishName = String(pickVal(raw, ['DishName', 'MenuItem', 'MenuName', 'Dish', 'ProductName', 'RecipeFor', 'RecipeName']) || '').trim();
     const dishId = String(pickVal(raw, ['DishID', 'ProductID']) || '').trim() || undefined;
     const dishSku = String(pickVal(raw, ['DishSKU', 'MenuSKU']) || '').trim() || undefined;
+    const dishCategory = String(pickVal(raw, ['DishCategory', 'MenuCategory']) || '').trim() || sheetCategory;
+    const prepStage = String(pickVal(raw, ['PrepStage', 'Stage', 'Phase', 'Section']) || '').trim() || undefined;
 
     const ingredientName = String(pickVal(raw, ['IngredientName', 'Ingredient', 'StockName', 'RawItem', 'Ingredients']) || '').trim();
     const ingredientId = String(pickVal(raw, ['IngredientID', 'StockID']) || '').trim() || undefined;
@@ -402,6 +459,16 @@ const parseRecipeObjects = (objects: Record<string, any>[]): ParsedRecipeRow[] =
     const lineTotalCost = parseNum(pickVal(raw, ['LineTotalCost', 'LineCost', 'TotalCost', 'Cost']));
     const qty = parseNum(pickVal(raw, ['QuantityRequired', 'QtyRequired', 'QtyUsed', 'Quantity', 'Qty', 'RecipeQty', 'Amount']));
     const targetFoodCostPercent = parseNum(pickVal(raw, ['TargetFoodCostPercent', 'TargetFoodCost']));
+    const yieldQuantity = parseNum(pickVal(raw, ['BatchYield', 'YieldQuantity', 'YieldQty', 'Yield']));
+    const rawYieldUnit = String(pickVal(raw, ['YieldUnit', 'BatchUnit']) || '').trim();
+    const yieldUnit = rawYieldUnit ? normalizeUnitSymbol(rawYieldUnit) : undefined;
+    const rawRecipeType = String(pickVal(raw, ['RecipeType', 'Kind', 'Type']) || '').trim().toLowerCase();
+    const recipeTypeHint: 'menu_dish' | 'sub_recipe' | undefined =
+      rawRecipeType.includes('sub') || rawRecipeType.includes('prep') || rawRecipeType.includes('batch')
+        ? 'sub_recipe'
+        : rawRecipeType.includes('menu') || rawRecipeType.includes('dish')
+        ? 'menu_dish'
+        : undefined;
 
     if ((!dishName && !dishId && !dishSku) || (!ingredientName && !ingredientId && !ingredientSku)) return;
     if (qty === undefined || qty <= 0) return;
@@ -418,15 +485,22 @@ const parseRecipeObjects = (objects: Record<string, any>[]): ParsedRecipeRow[] =
       dishId,
       dishSku,
       dishName,
+      dishCategory,
+      sheetName,
+      prepStage,
       ingredientId,
       ingredientSku,
       ingredientName,
       ingredientCategory,
       ingredientUnit,
+      uomMissing: !ingredientUnit,
       ingredientCostPrice: derivedUnitCost !== undefined ? Math.max(0, derivedUnitCost) : undefined,
       lineTotalCost: lineTotalCost !== undefined ? Math.max(0, lineTotalCost) : undefined,
       quantityRequired: qty,
-      targetFoodCostPercent
+      targetFoodCostPercent,
+      yieldQuantity,
+      yieldUnit,
+      recipeTypeHint
     });
   });
   return out;
@@ -507,6 +581,7 @@ const parseStackedDishCardSheet = (
   cardCount: number;
   menuRows: ParsedMenuRow[];
   recipeRows: ParsedRecipeRow[];
+  cardMeta: Record<string, ParsedRecipeCardMeta>;
 } => {
   const ingHeaders = new Set(['ingredients', 'ingredient', 'ingredientname', 'rawmaterial', 'rawmaterials', 'items', 'item']);
   const uomHeaders = new Set(['uom', 'unit', 'units', 'measure']);
@@ -565,12 +640,13 @@ const parseStackedDishCardSheet = (
   }
 
   if (anchors.length === 0) {
-    return { isStackedSheet: false, cardCount: 0, menuRows: [], recipeRows: [] };
+    return { isStackedSheet: false, cardCount: 0, menuRows: [], recipeRows: [], cardMeta: {} };
   }
 
   const sheetCategory = isMeaningfulSheetCategory(sheetName);
   const menuRows: ParsedMenuRow[] = [];
   const recipeRows: ParsedRecipeRow[] = [];
+  const cardMeta: Record<string, ParsedRecipeCardMeta> = {};
   let cardCount = 0;
 
   anchors.forEach((anchor, anchorIdx) => {
@@ -626,6 +702,7 @@ const parseStackedDishCardSheet = (
     const cardIngredients: ParsedRecipeRow[] = [];
     let footerStartRow = nextOverlappingAnchorRow;
     let emptyRun = 0;
+    let currentStage: string | undefined;
 
     for (let r = headerRow + 1; r < nextOverlappingAnchorRow; r++) {
       const row = grid[r] || [];
@@ -649,10 +726,20 @@ const parseStackedDishCardSheet = (
       emptyRun = 0;
 
       if (!rawIngCell) continue;
-      const qty = parseNum(row[cQty]);
-      if (qty === undefined || qty <= 0) continue;
 
       const rawUom = cUom >= 0 ? String(row[cUom] ?? '').trim() : '';
+      const qtyRaw = String(row[cQty] ?? '').trim();
+      const costRaw = cCost >= 0 ? String(row[cCost] ?? '').trim() : '';
+      const qty = parseNum(row[cQty]);
+
+      // Detect inline stage sub-headers like "BEFORE" / "AFTER" / "MARINADE" (label only, no qty/cost)
+      if (!qtyRaw && !costRaw && !rawUom && parseNum(rawIngCell) === undefined) {
+        currentStage = rawIngCell;
+        continue;
+      }
+
+      if (qty === undefined || qty <= 0) continue;
+
       const unit = rawUom ? normalizeUnitSymbol(rawUom) : undefined;
       const lineCost = cCost >= 0 ? parseNum(row[cCost]) : undefined;
       const unitCost = lineCost !== undefined && lineCost >= 0 ? Number((lineCost / qty).toFixed(6)) : undefined;
@@ -660,8 +747,12 @@ const parseStackedDishCardSheet = (
       cardIngredients.push({
         rowIndex: r + 1,
         dishName,
+        dishCategory: sheetCategory,
+        sheetName,
+        prepStage: currentStage,
         ingredientName: rawIngCell,
         ingredientUnit: unit,
+        uomMissing: !unit,
         ingredientCostPrice: unitCost,
         lineTotalCost: lineCost !== undefined ? Math.max(0, lineCost) : undefined,
         quantityRequired: qty
@@ -670,19 +761,29 @@ const parseStackedDishCardSheet = (
 
     if (cardIngredients.length === 0) return;
 
-    // 3. Parse summary footer rows (Food Cost %, Vat %, Total Menu Sales Price, Rounded Off)
+    // 3. Parse summary footer rows (Food Cost %, Vat %, Total Menu Sales Price, Rounded Off, optional Yield)
     let targetFoodCostPercent: number | undefined;
     let taxRatePercent: number | undefined;
     let totalSalesPrice: number | undefined;
     let roundedPrice: number | undefined;
     let previousPrice: number | undefined;
+    let yieldQuantity: number | undefined;
+    let yieldUnit: string | undefined;
 
     const footerLimit = Math.min(nextOverlappingAnchorRow, footerStartRow + 8);
     for (let rf = footerStartRow; rf < footerLimit; rf++) {
       const fRow = grid[rf] || [];
       const label = normalizeHeader(String(fRow[cIng] ?? ''));
       if (!label) continue;
-      if (!summaryStartLabels.has(label) && !label.startsWith('foodcost') && !label.startsWith('vat') && !label.startsWith('totalmenu') && !label.startsWith('rounded')) {
+      if (
+        !summaryStartLabels.has(label) &&
+        !label.startsWith('foodcost') &&
+        !label.startsWith('vat') &&
+        !label.startsWith('totalmenu') &&
+        !label.startsWith('sellingprice') &&
+        !label.startsWith('rounded') &&
+        !label.includes('yield')
+      ) {
         // Stop once we hit blank/unrelated rows past the footer
         if (rf > footerStartRow + 1) break;
         continue;
@@ -720,8 +821,13 @@ const parseStackedDishCardSheet = (
         targetFoodCostPercent = readFooterPercentValue();
       } else if (label === 'vat' || label === 'tax' || label.startsWith('vat')) {
         taxRatePercent = readFooterPercentValue();
-      } else if (label.includes('salesprice') || label.includes('menusales')) {
+      } else if (label.includes('salesprice') || label.includes('menusales') || label.includes('sellingprice')) {
         totalSalesPrice = readFooterNumericValue();
+      } else if (label.includes('yield')) {
+        const yQty = cQty >= 0 ? parseNum(fRow[cQty]) : readFooterNumericValue();
+        const yRawUom = cUom >= 0 ? String(fRow[cUom] ?? '').trim() : '';
+        if (yQty !== undefined && yQty > 0) yieldQuantity = yQty;
+        if (yRawUom) yieldUnit = normalizeUnitSymbol(yRawUom);
       } else if (label.startsWith('rounded')) {
         roundedPrice = readFooterNumericValue();
         for (let cRight = maxCol + 1; cRight <= Math.min((fRow.length || 0) - 1, maxCol + 2); cRight++) {
@@ -742,14 +848,31 @@ const parseStackedDishCardSheet = (
       (totalSalesPrice !== undefined ? Math.round(totalSalesPrice) : undefined) ??
       titleAdjacentPrice;
 
+    const hasSellingPrice = Boolean(finalMenuPrice !== undefined && finalMenuPrice > 0);
+
     cardIngredients.forEach(ri => {
       if (targetFoodCostPercent !== undefined) {
         ri.targetFoodCostPercent = targetFoodCostPercent;
       }
+      if (yieldQuantity !== undefined) ri.yieldQuantity = yieldQuantity;
+      if (yieldUnit) ri.yieldUnit = yieldUnit;
       recipeRows.push(ri);
     });
 
-    if (finalMenuPrice !== undefined && finalMenuPrice > 0) {
+    cardMeta[normalizeKey(dishName)] = {
+      dishName,
+      sheetName,
+      category: sheetCategory,
+      rowIndex: headerRow + 1,
+      hasSellingPrice,
+      sellingPrice: finalMenuPrice,
+      targetFoodCostPercent,
+      yieldQuantity,
+      yieldUnit,
+      suggestedKind: hasSellingPrice ? 'menu_dish' : 'sub_recipe'
+    };
+
+    if (hasSellingPrice && finalMenuPrice !== undefined) {
       const cat = sheetCategory || 'General';
       const { department, station, tileColor } = inferStationAndDeptFromCategory(cat, dishName);
       menuRows.push({
@@ -777,7 +900,8 @@ const parseStackedDishCardSheet = (
     isStackedSheet: cardCount > 0,
     cardCount,
     menuRows,
-    recipeRows
+    recipeRows,
+    cardMeta
   };
 };
 
@@ -790,6 +914,7 @@ export const parseUploadedWorkbookFile = async (
   const menuRows: ParsedMenuRow[] = [];
   const stockRows: ParsedStockRow[] = [];
   const recipeRows: ParsedRecipeRow[] = [];
+  const recipeCardMeta: Record<string, ParsedRecipeCardMeta> = {};
   const detectedSheets: string[] = [];
   const warnings: string[] = [];
 
@@ -806,6 +931,7 @@ export const parseUploadedWorkbookFile = async (
         if (stacked.isStackedSheet) {
           menuRows.push(...stacked.menuRows);
           recipeRows.push(...stacked.recipeRows);
+          Object.assign(recipeCardMeta, stacked.cardMeta);
           detectedSheets.push(
             `${sheetName} (${stacked.cardCount} dish card${stacked.cardCount === 1 ? '' : 's'}, ${stacked.recipeRows.length} ingredients)`
           );
@@ -829,7 +955,7 @@ export const parseUploadedWorkbookFile = async (
         stockRows.push(...parsed);
         detectedSheets.push(`${sheetName} (${parsed.length} stocks)`);
       } else if (kind === 'recipe') {
-        const parsed = parseRecipeObjects(objects);
+        const parsed = parseRecipeObjects(objects, sheetName);
         recipeRows.push(...parsed);
         detectedSheets.push(`${sheetName} (${parsed.length} recipe rows)`);
       } else {
@@ -868,6 +994,7 @@ export const parseUploadedWorkbookFile = async (
     menuRows,
     stockRows,
     recipeRows,
+    recipeCardMeta,
     detectedSheets,
     warnings
   };
@@ -877,19 +1004,23 @@ export const buildBulkSyncPlan = (params: {
   parsed: ParsedBulkWorkbook;
   existingProducts: Product[];
   existingStocks: StockItem[];
+  existingMasterRecipes?: KitchenMasterRecipe[];
   stockQtyPolicy: StockQtyPolicy;
   recipeSyncMode: RecipeSyncMode;
   autoCreateMissingIngredients: boolean;
   includeMenuUpdates?: boolean;
+  unpricedCardModes?: Record<string, UnpricedCardMode>;
 }): BulkSyncPlan => {
   const {
     parsed,
     existingProducts,
     existingStocks,
+    existingMasterRecipes = [],
     stockQtyPolicy,
     recipeSyncMode,
     autoCreateMissingIngredients,
-    includeMenuUpdates = true
+    includeMenuUpdates = true,
+    unpricedCardModes = {}
   } = params;
 
   const menuProducts = (existingProducts || []).filter(isMenuProduct);
@@ -1204,7 +1335,7 @@ export const buildBulkSyncPlan = (params: {
     }
   });
 
-  // 3. Plan Dish Recipes (BOM) — NEVER alters unlisted dishes!
+  // 3. Plan Sub-Recipes (Prep / Batch Bases) & Dish Recipes (BOM) — NEVER drops unpriced cards or guesses missing UOM!
   const allCandidateDishes = [...menuProducts, ...syntheticDishesForRecipes];
   const dishById = new Map<string, Product>();
   const dishBySku = new Map<string, Product>();
@@ -1217,7 +1348,28 @@ export const buildBulkSyncPlan = (params: {
     dishByName.set(normalizeKey(d.name), d);
   });
 
-  const groupedRecipeRows = new Map<string, { dish?: Product; fallbackLabel: string; rows: ParsedRecipeRow[] }>();
+  const masterRecipeById = new Map<string, KitchenMasterRecipe>();
+  const masterRecipeByName = new Map<string, KitchenMasterRecipe>();
+  (existingMasterRecipes || []).forEach(r => {
+    if (!r) return;
+    masterRecipeById.set(r.id, r);
+    masterRecipeByName.set(normalizeKey(r.name), r);
+  });
+
+  // Group all recipe rows by dish/card
+  type RecipeGroup = {
+    dish?: Product;
+    existingSubRecipe?: KitchenMasterRecipe;
+    fallbackLabel: string;
+    unpricedKey: string;
+    category: string;
+    sourceSheet?: string;
+    rows: ParsedRecipeRow[];
+    isSubRecipe: boolean;
+    isMenuDraft: boolean;
+  };
+
+  const groupedRecipeRows = new Map<string, RecipeGroup>();
   const recipeWarnings: string[] = [];
 
   parsed.recipeRows.forEach(r => {
@@ -1226,54 +1378,256 @@ export const buildBulkSyncPlan = (params: {
     if (!dish && r.dishSku) dish = dishBySku.get(normalizeKey(r.dishSku));
     if (!dish && r.dishName) dish = dishByName.get(normalizeKey(r.dishName));
 
-    const groupKey = dish ? dish.id : `unmatched::${normalizeKey(r.dishName || r.dishSku || r.dishId)}`;
+    const normDishKey = normalizeKey(r.dishName || r.dishSku || r.dishId);
+    const meta = parsed.recipeCardMeta?.[normDishKey];
+    const existingSub = !dish ? masterRecipeByName.get(normDishKey) : undefined;
+    const unpricedKey = normDishKey || `row-${r.rowIndex}`;
+    const chosenMode = unpricedCardModes[unpricedKey];
+    const hintSub = r.recipeTypeHint === 'sub_recipe' || meta?.suggestedKind === 'sub_recipe';
+    const isUnpriced = !dish;
+    const isMenuDraft = isUnpriced && chosenMode === 'menu_draft';
+    const isSubRecipe = isUnpriced && !isMenuDraft && (Boolean(existingSub) || hintSub || chosenMode !== 'menu_draft');
+
+    const groupKey = dish
+      ? `dish::${dish.id}`
+      : isMenuDraft
+      ? `draftmenu::${unpricedKey}`
+      : `sub::${existingSub ? existingSub.id : unpricedKey}`;
+
     const existingGroup = groupedRecipeRows.get(groupKey);
     if (existingGroup) {
       existingGroup.rows.push(r);
     } else {
       groupedRecipeRows.set(groupKey, {
         dish,
+        existingSubRecipe: existingSub,
         fallbackLabel: r.dishName || r.dishSku || r.dishId || `Row ${r.rowIndex}`,
-        rows: [r]
+        unpricedKey,
+        category: r.dishCategory || meta?.category || existingSub?.category || 'Prep & Sub-Recipes',
+        sourceSheet: r.sheetName || meta?.sheetName,
+        rows: [r],
+        isSubRecipe,
+        isMenuDraft
       });
+    }
+  });
+
+  // Pass 1: Pre-register virtual Sub-Recipes & Draft Menu Dishes so dishes referencing a sub-recipe (e.g. Pizza Dough) link automatically!
+  const virtualSubRecipeById = new Map<string, KitchenMasterRecipe>();
+  const virtualSubRecipeByName = new Map<string, KitchenMasterRecipe>();
+  (existingMasterRecipes || []).forEach(r => {
+    virtualSubRecipeById.set(r.id, r);
+    virtualSubRecipeByName.set(normalizeKey(r.name), r);
+  });
+
+  const plannedSubRecipeIdByGroupKey = new Map<string, string>();
+  const draftMenuDishByGroupKey = new Map<string, Product>();
+
+  let subIdx = 0;
+  let draftIdx = 0;
+  groupedRecipeRows.forEach((group, groupKey) => {
+    if (group.isSubRecipe) {
+      const subId = group.existingSubRecipe?.id || `rec-${timestamp}-${subIdx++}-${Math.random().toString(36).substring(2, 6)}`;
+      plannedSubRecipeIdByGroupKey.set(groupKey, subId);
+      const firstYieldQty = group.rows.find(r => r.yieldQuantity && r.yieldQuantity > 0)?.yieldQuantity;
+      const firstYieldUnit = group.rows.find(r => r.yieldUnit)?.yieldUnit;
+      const yieldQty = firstYieldQty ?? group.existingSubRecipe?.yieldQuantity ?? 1;
+      const yieldUnit = firstYieldUnit || group.existingSubRecipe?.yieldUnit || 'batch';
+      const approxCost = Number(
+        group.rows.reduce((sum, r) => sum + Number(r.lineTotalCost ?? (r.ingredientCostPrice || 0) * r.quantityRequired), 0).toFixed(2)
+      );
+      const virtualSub: KitchenMasterRecipe = {
+        id: subId,
+        name: group.fallbackLabel,
+        category: group.category,
+        type: 'batch_base',
+        yieldQuantity: yieldQty,
+        yieldUnit,
+        yieldMissing: !(firstYieldQty && firstYieldQty > 0) && !(group.existingSubRecipe && !group.existingSubRecipe.yieldMissing && group.existingSubRecipe.yieldQuantity > 0),
+        ingredients: group.existingSubRecipe?.ingredients || [],
+        totalCost: approxCost,
+        costPerYieldUnit: yieldQty > 0 ? Number((approxCost / yieldQty).toFixed(4)) : approxCost,
+        createdAt: group.existingSubRecipe?.createdAt || timestamp,
+        updatedAt: timestamp
+      };
+      virtualSubRecipeById.set(subId, virtualSub);
+      virtualSubRecipeByName.set(normalizeKey(virtualSub.name), virtualSub);
+    } else if (group.isMenuDraft) {
+      const newId = `prod-draft-${timestamp}-${draftIdx++}-${Math.random().toString(36).substring(2, 6)}`;
+      const cat = group.category === 'Prep & Sub-Recipes' ? 'General' : group.category;
+      const { department, station, tileColor } = inferStationAndDeptFromCategory(cat, group.fallbackLabel);
+      let candidateSku = `DFT-${100 + draftIdx}`;
+      while (usedSkus.has(candidateSku)) {
+        draftIdx++;
+        candidateSku = `DFT-${100 + draftIdx}`;
+      }
+      usedSkus.add(candidateSku);
+      let candidateBarcode = `890${Math.floor(1000000000 + Math.random() * 9000000000)}`;
+      while (usedBarcodes.has(candidateBarcode)) {
+        candidateBarcode = `890${Math.floor(1000000000 + Math.random() * 9000000000)}`;
+      }
+      usedBarcodes.add(candidateBarcode);
+
+      const draftRow: ParsedMenuRow = {
+        rowIndex: group.rows[0]?.rowIndex || 1,
+        department,
+        category: cat,
+        name: group.fallbackLabel,
+        price: 0,
+        targetFoodCostPercent: group.rows[0]?.targetFoodCostPercent,
+        subCategory: 'Standard',
+        prepStyle: 'Normal',
+        tileColor,
+        orderRoutingStation: station,
+        taxRatePercent: 13,
+        isTaxInclusive: true,
+        isDraftNoPrice: true
+      };
+      const payload: Omit<Product, 'id' | 'createdAt' | 'updatedAt'> & { id?: string } = {
+        id: newId,
+        sku: candidateSku,
+        barcode: candidateBarcode,
+        name: group.fallbackLabel,
+        retailPrice: 0,
+        targetFoodCostPercent: draftRow.targetFoodCostPercent,
+        costPrice: 0,
+        wholesalePrice: 0,
+        department,
+        category: cat,
+        subCategory: 'Standard',
+        subcategory: 'Standard',
+        prepStyle: 'Normal',
+        tileColor,
+        orderRoutingStation: station,
+        brand: 'In-House Kitchen',
+        baseUnit: 'Portion',
+        baseUnitSymbol: 'portion',
+        unit: 'portion',
+        alternativeUnits: [],
+        taxRatePercent: 13,
+        isTaxInclusive: true,
+        trackStock: false,
+        currentStock: 0,
+        soldCount: 0,
+        reorderLevel: 0,
+        warehouseId: 'wh-main',
+        warehouseName: 'Main Kitchen Store',
+        hasVariants: false,
+        itemType: station === 'bar' ? 'beverage' : 'menu_item',
+        status: 'active'
+      };
+      menuActions.push({
+        action: 'create',
+        row: draftRow,
+        changedFields: ['New Draft Menu Item (Price Rs. 0 — Set Selling Price)'],
+        payload,
+        warnings: ['No selling price in file — created as Draft Menu Item (Rs. 0)']
+      });
+      const syntheticProduct: Product = {
+        ...(payload as Product),
+        id: newId,
+        createdAt: timestamp,
+        updatedAt: timestamp
+      };
+      syntheticDishIds.add(newId);
+      draftMenuDishByGroupKey.set(groupKey, syntheticProduct);
     }
   });
 
   const autoCreatedStocks: Omit<StockItem, 'id' | 'createdAt' | 'updatedAt'>[] = [];
   const recipeActions: PlannedDishRecipeAction[] = [];
+  const subRecipeActions: PlannedSubRecipeAction[] = [];
 
-  groupedRecipeRows.forEach((group, idxKey) => {
-    if (!group.dish) {
-      const msg = `Dish "${group.fallbackLabel}" (${group.rows.length} recipe row${group.rows.length > 1 ? 's' : ''}) was not found in your Menu Items. Create or include it in Menu_Items first.`;
-      recipeWarnings.push(msg);
-      recipeActions.push({
-        dishId: idxKey,
-        dishName: group.fallbackLabel,
-        action: 'warning',
-        previousCount: 0,
-        nextIngredients: [],
-        nextTotalCost: 0,
-        matchedIngredientsCount: 0,
-        autoCreatedIngredientNames: [],
-        warnings: [msg]
-      });
-      return;
-    }
-
-    const dish = group.dish;
-    const prevIngredients = Array.isArray(dish.recipeIngredients) ? dish.recipeIngredients : [];
-    const dishWarnings: string[] = [];
+  // Shared helper to resolve an ingredient list with explicit warnings (no silent unit guessing, preserves stage rows)
+  const resolveIngredientRows = (
+    ownerLabel: string,
+    rows: ParsedRecipeRow[],
+    previousIngredients: RecipeIngredient[]
+  ): {
+    finalIngredients: RecipeIngredient[];
+    nextTotalCost: number;
+    matchedIngredientsCount: number;
+    autoCreatedNames: string[];
+    warnings: string[];
+  } => {
+    const warnings: string[] = [];
     const autoCreatedNames: string[] = [];
     const incomingIngredients: RecipeIngredient[] = [];
+    const missingUomNames = new Set<string>();
+    const skippedAutoStockNames = new Set<string>();
+    const ingredientNameCounts = new Map<string, number>();
 
-    group.rows.forEach((r, rIdx) => {
+    rows.forEach((r, rIdx) => {
+      const ingKey = normalizeKey(r.ingredientName);
+      if (ingKey) {
+        ingredientNameCounts.set(ingKey, (ingredientNameCounts.get(ingKey) || 0) + 1);
+      }
+
+      const rawUnitNorm = r.ingredientUnit ? normalizeUnitSymbol(r.ingredientUnit) : '';
+      const isUomMissing = Boolean(r.uomMissing || !rawUnitNorm);
+      if (isUomMissing && r.ingredientName) {
+        missingUomNames.add(r.ingredientName);
+      }
+
+      // 1. Check Sub-Recipe link first (unless explicitly matched by stock ID/SKU)
+      let subMatch: KitchenMasterRecipe | undefined;
+      if (!r.ingredientId && !r.ingredientSku && r.ingredientName) {
+        const candidateSub = virtualSubRecipeByName.get(normalizeKey(r.ingredientName));
+        if (candidateSub && normalizeKey(candidateSub.name) !== normalizeKey(ownerLabel)) {
+          subMatch = candidateSub;
+        }
+      }
+
+      if (subMatch) {
+        const unitLabel = rawUnitNorm;
+        let unitCost = 0;
+        let totalCost = 0;
+
+        if (r.ingredientCostPrice !== undefined && r.ingredientCostPrice >= 0) {
+          unitCost = r.ingredientCostPrice;
+          totalCost = r.lineTotalCost !== undefined ? Number(r.lineTotalCost.toFixed(4)) : Number((unitCost * r.quantityRequired).toFixed(4));
+        } else if (r.lineTotalCost !== undefined && r.lineTotalCost > 0) {
+          totalCost = Number(r.lineTotalCost.toFixed(4));
+          unitCost = r.quantityRequired > 0 ? Number((totalCost / r.quantityRequired).toFixed(6)) : 0;
+        } else if (!isUomMissing && !subMatch.yieldMissing && subMatch.costPerYieldUnit > 0) {
+          const factor = getUnitConversionFactor(unitLabel, subMatch.yieldUnit);
+          if (factor !== null) {
+            unitCost = Number((subMatch.costPerYieldUnit * factor).toFixed(6));
+            totalCost = Number((unitCost * r.quantityRequired).toFixed(4));
+          } else {
+            warnings.push(`Sub-recipe "${subMatch.name}" unit (${unitLabel}) differs from yield unit (${subMatch.yieldUnit}) — verify cost/yield.`);
+          }
+        } else if (subMatch.yieldMissing) {
+          warnings.push(`Sub-recipe "${subMatch.name}" is missing Batch Yield — set yield in Recipes to auto-cost & deplete.`);
+        }
+
+        incomingIngredients.push({
+          ingredientId: subMatch.id,
+          ingredientName: subMatch.name,
+          ingredientType: 'sub_recipe',
+          category: subMatch.category || 'Prep & Sub-Recipes',
+          prepStage: r.prepStage,
+          quantityRequired: r.quantityRequired,
+          unit: unitLabel,
+          stockUnit: subMatch.yieldUnit,
+          costPerUnit: unitCost,
+          totalCost,
+          trackStock: true,
+          uomMissing: isUomMissing || undefined,
+          warningNote: isUomMissing ? 'Missing UOM — assign unit before stock deduction' : undefined
+        });
+        return;
+      }
+
+      // 2. Match Raw Pantry Stock (ID -> SKU -> Name)
       let stockMatch: StockItem | undefined;
       if (r.ingredientId) stockMatch = stockById.get(r.ingredientId);
       if (!stockMatch && r.ingredientSku) stockMatch = stockBySku.get(normalizeKey(r.ingredientSku));
       if (!stockMatch && r.ingredientName) stockMatch = stockByName.get(normalizeKey(r.ingredientName));
 
       if (!stockMatch) {
-        if (autoCreateMissingIngredients && r.ingredientName) {
+        if (autoCreateMissingIngredients && r.ingredientName && !isUomMissing) {
+          // Safe to create Pantry Stock ONLY when UOM is known (never guess 'g'/'kg' on blank UOM!)
           const autoId = `raw-auto-${timestamp}-${autoCreatedStocks.length}-${Math.random().toString(36).substring(2, 6)}`;
           let autoSku = r.ingredientSku && !usedStockSkus.has(r.ingredientSku) ? r.ingredientSku : '';
           if (!autoSku) {
@@ -1286,18 +1640,17 @@ export const buildBulkSyncPlan = (params: {
           }
           usedStockSkus.add(autoSku);
 
-          const normRecipeUnit = normalizeUnitSymbol(r.ingredientUnit) || 'g';
           const baseStockUnit =
-            normRecipeUnit === 'g' || normRecipeUnit === 'mg'
+            rawUnitNorm === 'g' || rawUnitNorm === 'mg'
               ? 'kg'
-              : normRecipeUnit === 'ml'
+              : rawUnitNorm === 'ml'
               ? 'L'
-              : normRecipeUnit;
+              : rawUnitNorm;
           const derivedStockCost =
             r.lineTotalCost !== undefined && r.lineTotalCost > 0 && r.quantityRequired > 0
-              ? computeStockUnitCostFromRecipeLine(r.lineTotalCost, r.quantityRequired, normRecipeUnit, baseStockUnit)
+              ? computeStockUnitCostFromRecipeLine(r.lineTotalCost, r.quantityRequired, rawUnitNorm, baseStockUnit)
               : r.ingredientCostPrice !== undefined && r.ingredientCostPrice > 0
-              ? computeStockUnitCostFromRecipeLine(r.ingredientCostPrice, 1, normRecipeUnit, baseStockUnit)
+              ? computeStockUnitCostFromRecipeLine(r.ingredientCostPrice, 1, rawUnitNorm, baseStockUnit)
               : 0;
 
           const newStockPayload: Omit<StockItem, 'id' | 'createdAt' | 'updatedAt'> & { id?: string } = {
@@ -1325,20 +1678,73 @@ export const buildBulkSyncPlan = (params: {
           stockByName.set(normalizeKey(r.ingredientName), virtualItem);
           stockMatch = virtualItem;
           autoCreatedNames.push(r.ingredientName);
+        } else if (isUomMissing && r.ingredientName) {
+          // Keep the recipe line intact with explicit warning instead of dropping or fabricating a 'kg' stock!
+          skippedAutoStockNames.add(r.ingredientName);
+          const unitCost =
+            r.ingredientCostPrice !== undefined && r.ingredientCostPrice >= 0
+              ? r.ingredientCostPrice
+              : r.lineTotalCost !== undefined && r.quantityRequired > 0
+              ? Number((r.lineTotalCost / r.quantityRequired).toFixed(6))
+              : 0;
+          const totalCost =
+            r.lineTotalCost !== undefined && r.lineTotalCost >= 0
+              ? Number(r.lineTotalCost.toFixed(4))
+              : Number((unitCost * r.quantityRequired).toFixed(4));
+
+          incomingIngredients.push({
+            ingredientId: '',
+            ingredientName: r.ingredientName,
+            ingredientType: 'stock',
+            category: r.ingredientCategory || 'Kitchen Ingredients',
+            prepStage: r.prepStage,
+            quantityRequired: r.quantityRequired,
+            unit: '',
+            stockUnit: '',
+            costPerUnit: unitCost,
+            totalCost,
+            trackStock: true,
+            uomMissing: true,
+            warningNote: 'Missing UOM in import — Pantry unit & auto-deduction skipped until UOM is assigned'
+          });
+          return;
         } else {
-          const w = `Ingredient "${r.ingredientName || r.ingredientSku || r.ingredientId}" not found in Stock Items (skipped).`;
-          dishWarnings.push(w);
-          recipeWarnings.push(`${dish.name}: ${w}`);
+          const w = `Ingredient "${r.ingredientName || r.ingredientSku || r.ingredientId}" not found in Stock Items (kept unlinked with warning).`;
+          warnings.push(w);
+          const unitCost =
+            r.ingredientCostPrice !== undefined && r.ingredientCostPrice >= 0
+              ? r.ingredientCostPrice
+              : r.lineTotalCost !== undefined && r.quantityRequired > 0
+              ? Number((r.lineTotalCost / r.quantityRequired).toFixed(6))
+              : 0;
+          const totalCost =
+            r.lineTotalCost !== undefined && r.lineTotalCost >= 0
+              ? Number(r.lineTotalCost.toFixed(4))
+              : Number((unitCost * r.quantityRequired).toFixed(4));
+          incomingIngredients.push({
+            ingredientId: '',
+            ingredientName: r.ingredientName || r.ingredientSku || r.ingredientId || 'Unknown',
+            ingredientType: 'stock',
+            category: r.ingredientCategory || 'Kitchen Ingredients',
+            prepStage: r.prepStage,
+            quantityRequired: r.quantityRequired,
+            unit: rawUnitNorm,
+            stockUnit: '',
+            costPerUnit: unitCost,
+            totalCost,
+            trackStock: false,
+            warningNote: w
+          });
           return;
         }
       }
 
-      const unitLabel = normalizeUnitSymbol(r.ingredientUnit || stockMatch.unit) || 'unit';
-      const convertedStockUnitCost = computeRecipeUnitCostFromStock(
-        Number(stockMatch.costPrice || 0),
-        stockMatch.unit,
-        unitLabel
-      );
+      // Stock matched — keep recipe line's UOM strictly empty if missing in file (never fabricate!)
+      const unitLabel = isUomMissing ? '' : rawUnitNorm;
+      const convertedStockUnitCost =
+        !isUomMissing && stockMatch.costPrice
+          ? computeRecipeUnitCostFromStock(Number(stockMatch.costPrice || 0), stockMatch.unit, unitLabel)
+          : 0;
       const unitCost =
         r.ingredientCostPrice !== undefined && r.ingredientCostPrice > 0
           ? r.ingredientCostPrice
@@ -1351,55 +1757,245 @@ export const buildBulkSyncPlan = (params: {
       incomingIngredients.push({
         ingredientId: stockMatch.id,
         ingredientName: stockMatch.name,
+        ingredientType: 'stock',
         category: stockMatch.category,
+        prepStage: r.prepStage,
         quantityRequired: r.quantityRequired,
         unit: unitLabel,
         stockUnit: normalizeUnitSymbol(stockMatch.unit) || stockMatch.unit,
         costPerUnit: unitCost,
         totalCost,
         currentStock: stockMatch.currentStock,
-        trackStock: stockMatch.trackStock !== false
+        trackStock: stockMatch.trackStock !== false,
+        uomMissing: isUomMissing || undefined,
+        warningNote: isUomMissing
+          ? `Missing UOM in sheet (Stock is tracked in ${stockMatch.unit}) — assign recipe UOM before stock deduction`
+          : undefined
       });
     });
 
-    // Combine according to recipeSyncMode
-    let finalIngredients: RecipeIngredient[];
-    if (recipeSyncMode === 'append_ingredients') {
-      const mergedMap = new Map<string, RecipeIngredient>();
-      prevIngredients.forEach(pi => mergedMap.set(pi.ingredientId, { ...pi }));
-      incomingIngredients.forEach(ii => mergedMap.set(ii.ingredientId, ii));
-      finalIngredients = Array.from(mergedMap.values());
-    } else {
-      // Deduplicate by ingredientId within the uploaded sheet for this dish
-      const deduped = new Map<string, RecipeIngredient>();
-      incomingIngredients.forEach(ii => deduped.set(ii.ingredientId, ii));
-      finalIngredients = Array.from(deduped.values());
+    if (missingUomNames.size > 0) {
+      warnings.push(
+        `Missing UOM on ${missingUomNames.size} ingredient${missingUomNames.size === 1 ? '' : 's'} (${Array.from(missingUomNames).join(', ')}) — kept with warning; stock auto-deduction guarded until unit is assigned.`
+      );
+    }
+    if (skippedAutoStockNames.size > 0) {
+      warnings.push(
+        `Skipped auto-creating Pantry Stock for blank-UOM item${skippedAutoStockNames.size === 1 ? '' : 's'} (${Array.from(skippedAutoStockNames).join(', ')}) to avoid guessing units.`
+      );
     }
 
+    const repeatedNames = Array.from(ingredientNameCounts.entries())
+      .filter(([, count]) => count > 1)
+      .map(([k]) => rows.find(rr => normalizeKey(rr.ingredientName) === k)?.ingredientName || k);
+    if (repeatedNames.length > 0) {
+      warnings.push(
+        `Repeated ingredient row${repeatedNames.length === 1 ? '' : 's'} preserved (${repeatedNames.join(', ')}) — verify stage/unit rows.`
+      );
+    }
+
+    // Merge/preserve rows WITHOUT losing distinct stages, missing-UOM lines, or incompatible units!
+    const buildDedupeKey = (ing: RecipeIngredient): string => {
+      const baseIdent = ing.ingredientId || `name::${normalizeKey(ing.ingredientName)}`;
+      const stageKey = normalizeKey(ing.prepStage || '');
+      const unitKey = ing.uomMissing ? `__missing_uom__` : normalizeUnitSymbol(ing.unit);
+      return `${baseIdent}::${stageKey}::${unitKey}`;
+    };
+
+    const mergeIntoMap = (targetMap: Map<string, RecipeIngredient>, item: RecipeIngredient) => {
+      const key = buildDedupeKey(item);
+      const existing = targetMap.get(key);
+      if (!existing || item.uomMissing || existing.uomMissing) {
+        // When UOM is missing, preserve distinct rows using unique fallback suffix so BEFORE(500) & AFTER(1) are never merged blindly!
+        const safeKey = existing ? `${key}::row-${targetMap.size}` : key;
+        targetMap.set(safeKey, { ...item });
+      } else {
+        // Same ingredient + same stage + same explicit unit -> sum quantities & costs cleanly
+        const combinedQty = Number((Number(existing.quantityRequired || 0) + Number(item.quantityRequired || 0)).toFixed(4));
+        const combinedCost = Number((Number(existing.totalCost || 0) + Number(item.totalCost || 0)).toFixed(4));
+        targetMap.set(key, {
+          ...existing,
+          quantityRequired: combinedQty,
+          totalCost: combinedCost,
+          costPerUnit: combinedQty > 0 ? Number((combinedCost / combinedQty).toFixed(6)) : existing.costPerUnit
+        });
+      }
+    };
+
+    const mergedMap = new Map<string, RecipeIngredient>();
+    if (recipeSyncMode === 'append_ingredients') {
+      previousIngredients.forEach(pi => mergeIntoMap(mergedMap, pi));
+    }
+    incomingIngredients.forEach(ii => mergeIntoMap(mergedMap, ii));
+
+    const finalIngredients = Array.from(mergedMap.values());
     const nextTotalCost = Number(
       finalIngredients.reduce((sum, i) => sum + Number(i.totalCost || 0), 0).toFixed(2)
     );
 
+    return {
+      finalIngredients,
+      nextTotalCost,
+      matchedIngredientsCount: incomingIngredients.filter(i => Boolean(i.ingredientId)).length,
+      autoCreatedNames,
+      warnings
+    };
+  };
+
+  // Pass 2A: Resolve all Prep / Sub-Recipes first so downstream Menu Dishes see final totalCost & warnings
+  groupedRecipeRows.forEach((group, groupKey) => {
+    if (!group.isSubRecipe) return;
+
+    const subId = plannedSubRecipeIdByGroupKey.get(groupKey)!;
+    const existingSub = group.existingSubRecipe;
+    const prevIngredients = Array.isArray(existingSub?.ingredients) ? existingSub!.ingredients : [];
+    const resolved = resolveIngredientRows(group.fallbackLabel, group.rows, prevIngredients);
+
+    const firstYieldQty = group.rows.find(r => r.yieldQuantity && r.yieldQuantity > 0)?.yieldQuantity;
+    const firstYieldUnit = group.rows.find(r => r.yieldUnit)?.yieldUnit;
+    const yieldQuantity = firstYieldQty ?? existingSub?.yieldQuantity ?? 1;
+    const yieldUnit = firstYieldUnit || existingSub?.yieldUnit || 'batch';
+    const yieldMissing =
+      !(firstYieldQty && firstYieldQty > 0) &&
+      !(existingSub && !existingSub.yieldMissing && existingSub.yieldQuantity > 0);
+    const costPerYieldUnit = yieldQuantity > 0 ? Number((resolved.nextTotalCost / yieldQuantity).toFixed(4)) : resolved.nextTotalCost;
+    const targetFoodCostPercent =
+      group.rows.find(r => r.targetFoodCostPercent !== undefined)?.targetFoodCostPercent ?? existingSub?.targetFoodCostPercent;
+
+    const subWarnings: string[] = [
+      'No selling price in file — imported as Prep / Sub-Recipe (hidden from POS)',
+      ...(yieldMissing ? ['Batch Yield not specified (defaulting divisor to 1 batch — set actual yield in Recipes)'] : []),
+      ...resolved.warnings
+    ];
+    subWarnings.forEach(w => recipeWarnings.push(`${group.fallbackLabel}: ${w}`));
+
+    const prevSig = existingSub
+      ? JSON.stringify({
+          name: existingSub.name,
+          category: existingSub.category,
+          yieldQuantity: existingSub.yieldQuantity,
+          yieldUnit: existingSub.yieldUnit,
+          ings: existingSub.ingredients.map(i => [i.ingredientId, i.ingredientName, i.prepStage || '', i.quantityRequired, i.unit, Number(i.totalCost || 0), Boolean(i.uomMissing)])
+        })
+      : '';
+    const nextSig = JSON.stringify({
+      name: group.fallbackLabel,
+      category: group.category,
+      yieldQuantity,
+      yieldUnit,
+      ings: resolved.finalIngredients.map(i => [i.ingredientId, i.ingredientName, i.prepStage || '', i.quantityRequired, i.unit, Number(i.totalCost || 0), Boolean(i.uomMissing)])
+    });
+
+    const action: 'create' | 'update' | 'unchanged' = !existingSub
+      ? 'create'
+      : prevSig !== nextSig
+      ? 'update'
+      : 'unchanged';
+
+    const payload: Omit<KitchenMasterRecipe, 'id' | 'createdAt' | 'updatedAt'> & { id?: string } = {
+      id: subId,
+      name: group.fallbackLabel,
+      category: group.category,
+      type: 'batch_base',
+      yieldQuantity,
+      yieldUnit,
+      yieldMissing,
+      ingredients: resolved.finalIngredients,
+      totalCost: resolved.nextTotalCost,
+      costPerYieldUnit,
+      targetFoodCostPercent,
+      warnings: subWarnings,
+      needsReview: subWarnings.length > 0,
+      sourceSheet: group.sourceSheet
+    };
+
+    const updatePatch: Partial<KitchenMasterRecipe> | undefined =
+      action === 'update'
+        ? {
+            name: group.fallbackLabel,
+            category: group.category,
+            yieldQuantity,
+            yieldUnit,
+            yieldMissing,
+            ingredients: resolved.finalIngredients,
+            totalCost: resolved.nextTotalCost,
+            costPerYieldUnit,
+            targetFoodCostPercent,
+            warnings: subWarnings,
+            needsReview: subWarnings.length > 0,
+            sourceSheet: group.sourceSheet
+          }
+        : undefined;
+
+    // Keep virtual sub-recipe updated with exact cost for Pass 2B
+    virtualSubRecipeById.set(subId, {
+      ...(payload as KitchenMasterRecipe),
+      id: subId,
+      createdAt: existingSub?.createdAt || timestamp,
+      updatedAt: timestamp
+    });
+    virtualSubRecipeByName.set(normalizeKey(group.fallbackLabel), virtualSubRecipeById.get(subId)!);
+
+    subRecipeActions.push({
+      recipeId: subId,
+      name: group.fallbackLabel,
+      category: group.category,
+      unpricedKey: group.unpricedKey,
+      sourceSheet: group.sourceSheet,
+      action,
+      existingRecipe: existingSub,
+      yieldQuantity,
+      yieldUnit,
+      yieldMissing,
+      targetFoodCostPercent,
+      nextIngredients: resolved.finalIngredients,
+      nextTotalCost: resolved.nextTotalCost,
+      costPerYieldUnit,
+      autoCreatedIngredientNames: resolved.autoCreatedNames,
+      warnings: subWarnings,
+      needsReview: subWarnings.length > 0,
+      payload: action === 'create' ? payload : undefined,
+      updatePatch
+    });
+  });
+
+  // Pass 2B: Resolve all Menu Dish Recipes (existing, new from Menu_Items/cards, or Draft Menu items)
+  groupedRecipeRows.forEach((group, groupKey) => {
+    if (group.isSubRecipe) return;
+
+    const dish = group.dish || draftMenuDishByGroupKey.get(groupKey);
+    if (!dish) return;
+
+    const prevIngredients = Array.isArray(dish.recipeIngredients) ? dish.recipeIngredients : [];
+    const resolved = resolveIngredientRows(dish.name, group.rows, prevIngredients);
+    const dishWarnings = group.isMenuDraft
+      ? ['No selling price in file — flagged as Draft Menu Item (Rs. 0)', ...resolved.warnings]
+      : [...resolved.warnings];
+    dishWarnings.forEach(w => recipeWarnings.push(`${dish.name}: ${w}`));
+
     const prevSignature = JSON.stringify(
-      prevIngredients.map(i => [i.ingredientId, i.quantityRequired, i.unit, Number(i.costPerUnit || 0)])
+      prevIngredients.map(i => [i.ingredientId, i.ingredientName, i.prepStage || '', i.quantityRequired, i.unit, Number(i.costPerUnit || 0), Boolean(i.uomMissing)])
     );
     const nextSignature = JSON.stringify(
-      finalIngredients.map(i => [i.ingredientId, i.quantityRequired, i.unit, Number(i.costPerUnit || 0)])
+      resolved.finalIngredients.map(i => [i.ingredientId, i.ingredientName, i.prepStage || '', i.quantityRequired, i.unit, Number(i.costPerUnit || 0), Boolean(i.uomMissing)])
     );
 
-    const isChanged = prevSignature !== nextSignature && finalIngredients.length > 0;
+    const isChanged = prevSignature !== nextSignature && resolved.finalIngredients.length > 0;
 
     recipeActions.push({
       dishId: dish.id,
       dishName: dish.name,
       dishSku: dish.sku,
       isNewDishFromFile: syntheticDishIds.has(dish.id),
-      action: finalIngredients.length === 0 ? 'warning' : isChanged ? 'update' : 'unchanged',
+      isUnpricedCard: group.isMenuDraft,
+      unpricedKey: group.unpricedKey,
+      sourceCategory: group.category,
+      action: resolved.finalIngredients.length === 0 ? 'warning' : isChanged ? 'update' : 'unchanged',
       previousCount: prevIngredients.length,
-      nextIngredients: finalIngredients,
-      nextTotalCost,
-      matchedIngredientsCount: incomingIngredients.length,
-      autoCreatedIngredientNames: autoCreatedNames,
+      nextIngredients: resolved.finalIngredients,
+      nextTotalCost: resolved.nextTotalCost,
+      matchedIngredientsCount: resolved.matchedIngredientsCount,
+      autoCreatedIngredientNames: resolved.autoCreatedNames,
       warnings: dishWarnings
     });
   });
@@ -1414,6 +2010,9 @@ export const buildBulkSyncPlan = (params: {
     autoCreateIngredients: autoCreatedStocks.length,
     recipeDishesUpdated: recipeActions.filter(a => a.action === 'update').length,
     recipeDishesUnchanged: recipeActions.filter(a => a.action === 'unchanged').length,
+    subRecipeCreate: subRecipeActions.filter(a => a.action === 'create').length,
+    subRecipeUpdate: subRecipeActions.filter(a => a.action === 'update').length,
+    subRecipeUnchanged: subRecipeActions.filter(a => a.action === 'unchanged').length,
     warningsCount: recipeWarnings.length + parsed.warnings.length
   };
 
@@ -1422,6 +2021,7 @@ export const buildBulkSyncPlan = (params: {
     stockActions,
     autoCreatedStocks,
     recipeActions,
+    subRecipeActions,
     recipeWarnings,
     summary
   };

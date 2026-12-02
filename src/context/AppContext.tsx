@@ -19,7 +19,11 @@ import {
   getDefaultStaffModulePermissions 
 } from '../utils/staffPermissionUtils';
 import { sanitizeMenuHierarchyForTenant } from '../utils/menuHierarchyUtils';
-import { convertRecipeQtyToStockUnit } from '../utils/recipeUnitConversion';
+import {
+  convertRecipeQtyToStockUnit,
+  expandRecipeIngredientsToStockDeductions,
+  isRecipeIngredientSafeForStockDeduction
+} from '../utils/recipeUnitConversion';
 import {
   applyMergeTablesState,
   applySwapTablesState,
@@ -585,8 +589,10 @@ interface AppContextType {
 
   // Kitchen Master Recipes & Batch Preps
   masterRecipes: KitchenMasterRecipe[];
-  addMasterRecipe: (recipe: Omit<KitchenMasterRecipe, 'id' | 'createdAt' | 'updatedAt'>) => Promise<KitchenMasterRecipe>;
+  addMasterRecipe: (recipe: Omit<KitchenMasterRecipe, 'id' | 'createdAt' | 'updatedAt'> & { id?: string }) => Promise<KitchenMasterRecipe>;
+  addMasterRecipesBatch: (recipes: (Omit<KitchenMasterRecipe, 'id' | 'createdAt' | 'updatedAt'> & { id?: string })[]) => Promise<KitchenMasterRecipe[]>;
   updateMasterRecipe: (id: string, updates: Partial<KitchenMasterRecipe>) => Promise<void>;
+  updateMasterRecipesBatch: (updatesList: { id: string; updates: Partial<KitchenMasterRecipe> }[]) => Promise<void>;
   deleteMasterRecipe: (id: string) => Promise<void>;
 
   // Thermal Printers & Hardware
@@ -2864,6 +2870,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }
     return [];
   });
+  const masterRecipesRef = useRef<KitchenMasterRecipe[]>(masterRecipes);
+  masterRecipesRef.current = masterRecipes;
 
   // Reset all in-memory state, refs, and tenant-scoped localStorage when switching/creating/logging out of a restaurant
   const resetTenantInMemoryState = useCallback((targetRestroId: string, ownerName?: string, ownerEmail?: string) => {
@@ -2932,12 +2940,14 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     setStaffStatuses(INITIAL_STAFF_STATUSES);
     setFoodWasteRecords([]);
     setMasterRecipes([]);
+    masterRecipesRef.current = [];
   }, [setSelectedTableId]);
 
   resetTenantRef.current = resetTenantInMemoryState;
 
   // Local persistence sync
   useEffect(() => {
+    masterRecipesRef.current = masterRecipes;
     localStorage.setItem('quickims_master_recipes', JSON.stringify(masterRecipes));
   }, [masterRecipes]);
 
@@ -3662,8 +3672,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         setFoodWasteRecords(loadedWaste.sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0)));
         localStorage.setItem('quickims_food_waste', JSON.stringify(loadedWaste));
 
-        setMasterRecipes(loadedRecipes.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0)));
-        localStorage.setItem('quickims_master_recipes', JSON.stringify(loadedRecipes));
+        const sortedMasterRecipes = loadedRecipes.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+        masterRecipesRef.current = sortedMasterRecipes;
+        setMasterRecipes(sortedMasterRecipes);
+        localStorage.setItem('quickims_master_recipes', JSON.stringify(sortedMasterRecipes));
 
         setAttendanceRecords(loadedAttendance.sort((a, b) => (b.clockInTime || 0) - (a.clockInTime || 0)));
         localStorage.setItem('quickims_attendance', JSON.stringify(loadedAttendance));
@@ -6534,20 +6546,37 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       setKitchenTickets(nextTicketsSync);
     }
 
-    // Deplete raw ingredients / inventory for all items
+    // Deplete raw ingredients / inventory (with missing-UOM safety guards & recursive Prep / Sub-Recipe explosion)
+    const latestProductsSnapshot = productsRef.current.length > 0 ? productsRef.current : products;
+    const latestMasterRecipes = masterRecipesRef.current.length > 0 ? masterRecipesRef.current : masterRecipes;
+
     setProducts(prevProducts => {
       let updatedProducts = [...prevProducts];
 
       params.items.forEach(item => {
         const menuItem = updatedProducts.find(p => p.id === item.productId);
-        if (menuItem && menuItem.recipeIngredients && menuItem.recipeIngredients.length > 0) {
-          menuItem.recipeIngredients.forEach(ing => {
-            const rawItemIndex = updatedProducts.findIndex(p => p.id === ing.ingredientId);
+        const linkedMaster = menuItem?.linkedRecipeId
+          ? latestMasterRecipes.find(r => r.id === menuItem.linkedRecipeId)
+          : undefined;
+        const bomIngredients =
+          menuItem?.recipeIngredients && menuItem.recipeIngredients.length > 0
+            ? menuItem.recipeIngredients
+            : linkedMaster?.ingredients || [];
+
+        if (menuItem && bomIngredients.length > 0) {
+          const { deductions } = expandRecipeIngredientsToStockDeductions({
+            ingredients: bomIngredients,
+            masterRecipes: latestMasterRecipes,
+            multiplier: Number(item.quantity || 1)
+          });
+          deductions.forEach(ded => {
+            const rawItemIndex = updatedProducts.findIndex(p => p.id === ded.ingredientId);
             if (rawItemIndex >= 0) {
               const rawProd = updatedProducts[rawItemIndex];
+              const targetUnit = rawProd.unit || rawProd.baseUnitSymbol;
+              if (!isRecipeIngredientSafeForStockDeduction(ded, targetUnit).safe) return;
               const currentStock = rawProd.currentStock;
-              const convertedQty = convertRecipeQtyToStockUnit(ing.quantityRequired || 0, ing.unit, rawProd.unit || rawProd.baseUnitSymbol);
-              const deduction = convertedQty * item.quantity;
+              const deduction = convertRecipeQtyToStockUnit(ded.quantityRequired, ded.unit, targetUnit);
               updatedProducts[rawItemIndex] = {
                 ...rawProd,
                 currentStock: Number(Math.max(0, currentStock - deduction).toFixed(4))
@@ -6573,15 +6602,27 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       let updatedStock = [...prevStock];
       let hasChanges = false;
       params.items.forEach(item => {
-        const menuItem = products.find(p => p.id === item.productId);
-        if (menuItem && menuItem.recipeIngredients && menuItem.recipeIngredients.length > 0) {
-          menuItem.recipeIngredients.forEach(ing => {
-            const stockIdx = updatedStock.findIndex(s => s.id === ing.ingredientId);
+        const menuItem = latestProductsSnapshot.find(p => p.id === item.productId);
+        const linkedMaster = menuItem?.linkedRecipeId
+          ? latestMasterRecipes.find(r => r.id === menuItem.linkedRecipeId)
+          : undefined;
+        const bomIngredients =
+          menuItem?.recipeIngredients && menuItem.recipeIngredients.length > 0
+            ? menuItem.recipeIngredients
+            : linkedMaster?.ingredients || [];
+
+        if (menuItem && bomIngredients.length > 0) {
+          const { deductions } = expandRecipeIngredientsToStockDeductions({
+            ingredients: bomIngredients,
+            masterRecipes: latestMasterRecipes,
+            multiplier: Number(item.quantity || 1)
+          });
+          deductions.forEach(ded => {
+            const stockIdx = updatedStock.findIndex(s => s.id === ded.ingredientId);
             if (stockIdx >= 0) {
               const sItem = updatedStock[stockIdx];
-              if (sItem.trackStock !== false && ing.trackStock !== false) {
-                const convertedQty = convertRecipeQtyToStockUnit(Number(ing.quantityRequired || 0), ing.unit, sItem.unit);
-                const deduction = convertedQty * Number(item.quantity || 1);
+              if (sItem.trackStock !== false && isRecipeIngredientSafeForStockDeduction(ded, sItem.unit).safe) {
+                const deduction = convertRecipeQtyToStockUnit(ded.quantityRequired, ded.unit, sItem.unit);
                 const newBal = Number(Math.max(0, Number(sItem.currentStock || 0) - deduction).toFixed(4));
                 hasChanges = true;
                 updatedStock[stockIdx] = {
@@ -6911,17 +6952,36 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     if (affectedTicket) {
       // Inventory Handling based on Disposition:
       if (disposition === 'return_to_stock') {
+        const latestProductsSnapshot = productsRef.current.length > 0 ? productsRef.current : products;
+        const latestMasterRecipes = masterRecipesRef.current.length > 0 ? masterRecipesRef.current : masterRecipes;
+        const matchedMenuForCancel = latestProductsSnapshot.find(
+          p => p.id === cancelledTargetProductId || (Boolean(p.name && cancelledItemName) && String(p.name).toLowerCase() === String(cancelledItemName).toLowerCase())
+        );
+        const linkedMasterForCancel = matchedMenuForCancel?.linkedRecipeId
+          ? latestMasterRecipes.find(r => r.id === matchedMenuForCancel.linkedRecipeId)
+          : undefined;
+        const bomForCancel =
+          matchedMenuForCancel?.recipeIngredients && matchedMenuForCancel.recipeIngredients.length > 0
+            ? matchedMenuForCancel.recipeIngredients
+            : linkedMasterForCancel?.ingredients || [];
+
         // Restores ingredient inventory (cooking had not started or sealed item)
         setProducts(prevProducts => {
           let updated = [...prevProducts];
           const menuItem = updated.find(p => p.id === cancelledTargetProductId || (Boolean(p.name && cancelledItemName) && String(p.name).toLowerCase() === String(cancelledItemName).toLowerCase()));
-          if (menuItem && menuItem.recipeIngredients && menuItem.recipeIngredients.length > 0) {
-            menuItem.recipeIngredients.forEach(ing => {
-              const rawIndex = updated.findIndex(p => p.id === ing.ingredientId);
+          if (menuItem && bomForCancel.length > 0) {
+            const { deductions } = expandRecipeIngredientsToStockDeductions({
+              ingredients: bomForCancel,
+              masterRecipes: latestMasterRecipes,
+              multiplier: actualCancelQty
+            });
+            deductions.forEach(ded => {
+              const rawIndex = updated.findIndex(p => p.id === ded.ingredientId);
               if (rawIndex >= 0) {
                 const rawProd = updated[rawIndex];
-                const convertedQty = convertRecipeQtyToStockUnit(ing.quantityRequired || 0, ing.unit, rawProd.unit || rawProd.baseUnitSymbol);
-                const addBack = convertedQty * actualCancelQty;
+                const targetUnit = rawProd.unit || rawProd.baseUnitSymbol;
+                if (!isRecipeIngredientSafeForStockDeduction(ded, targetUnit).safe) return;
+                const addBack = convertRecipeQtyToStockUnit(ded.quantityRequired, ded.unit, targetUnit);
                 updated[rawIndex] = {
                   ...rawProd,
                   currentStock: Number(((rawProd.currentStock || 0) + addBack).toFixed(4))
@@ -6939,6 +6999,37 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           }
           return updated;
         });
+
+        if (bomForCancel.length > 0) {
+          const { deductions } = expandRecipeIngredientsToStockDeductions({
+            ingredients: bomForCancel,
+            masterRecipes: latestMasterRecipes,
+            multiplier: actualCancelQty
+          });
+          setStockItems(prevStock => {
+            let updatedStock = [...prevStock];
+            let hasChanges = false;
+            deductions.forEach(ded => {
+              const stockIdx = updatedStock.findIndex(s => s.id === ded.ingredientId);
+              if (stockIdx >= 0) {
+                const sItem = updatedStock[stockIdx];
+                if (sItem.trackStock !== false && isRecipeIngredientSafeForStockDeduction(ded, sItem.unit).safe) {
+                  const addBack = convertRecipeQtyToStockUnit(ded.quantityRequired, ded.unit, sItem.unit);
+                  const newBal = Number((Number(sItem.currentStock || 0) + addBack).toFixed(4));
+                  hasChanges = true;
+                  updatedStock[stockIdx] = { ...sItem, currentStock: newBal, updatedAt: Date.now() };
+                  if (db && restaurantId && restaurantId !== 'restro_guest') {
+                    setDoc(doc(db, 'restaurants', restaurantId, 'stock', sItem.id), { currentStock: newBal, updatedAt: Date.now() }, { merge: true }).catch(() => {});
+                  }
+                }
+              }
+            });
+            if (hasChanges) {
+              localStorage.setItem('quickims_stock_items', JSON.stringify(updatedStock));
+            }
+            return updatedStock;
+          });
+        }
       } else if (disposition === 'mark_as_waste') {
         // Keeps ingredients deducted and logs to Kitchen Waste & Loss report
         const matchedProduct = products.find(p => p.id === cancelledTargetProductId || (Boolean(p.name && cancelledItemName) && String(p.name).toLowerCase() === String(cancelledItemName).toLowerCase()));
@@ -7164,17 +7255,36 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     });
 
     if (affectedTicket) {
+      const latestProductsSnapshot = productsRef.current.length > 0 ? productsRef.current : products;
+      const latestMasterRecipes = masterRecipesRef.current.length > 0 ? masterRecipesRef.current : masterRecipes;
+      const matchedMenuForRestore = latestProductsSnapshot.find(
+        p => p.id === restoredTargetProductId || (Boolean(p.name && restoredItemName) && String(p.name).toLowerCase() === String(restoredItemName).toLowerCase())
+      );
+      const linkedMasterForRestore = matchedMenuForRestore?.linkedRecipeId
+        ? latestMasterRecipes.find(r => r.id === matchedMenuForRestore.linkedRecipeId)
+        : undefined;
+      const bomForRestore =
+        matchedMenuForRestore?.recipeIngredients && matchedMenuForRestore.recipeIngredients.length > 0
+          ? matchedMenuForRestore.recipeIngredients
+          : linkedMasterForRestore?.ingredients || [];
+
       // 1. Deduct ingredient stock back if item had been returned to stock previously
       setProducts(prevProducts => {
         let updated = [...prevProducts];
         const menuItem = updated.find(p => p.id === restoredTargetProductId || (Boolean(p.name && restoredItemName) && String(p.name).toLowerCase() === String(restoredItemName).toLowerCase()));
-        if (menuItem && menuItem.recipeIngredients && menuItem.recipeIngredients.length > 0) {
-          menuItem.recipeIngredients.forEach(ing => {
-            const rawIndex = updated.findIndex(p => p.id === ing.ingredientId);
+        if (menuItem && bomForRestore.length > 0) {
+          const { deductions } = expandRecipeIngredientsToStockDeductions({
+            ingredients: bomForRestore,
+            masterRecipes: latestMasterRecipes,
+            multiplier: actualRestoreQty
+          });
+          deductions.forEach(ded => {
+            const rawIndex = updated.findIndex(p => p.id === ded.ingredientId);
             if (rawIndex >= 0) {
               const rawProd = updated[rawIndex];
-              const convertedQty = convertRecipeQtyToStockUnit(ing.quantityRequired || 0, ing.unit, rawProd.unit || rawProd.baseUnitSymbol);
-              const deductBack = convertedQty * actualRestoreQty;
+              const targetUnit = rawProd.unit || rawProd.baseUnitSymbol;
+              if (!isRecipeIngredientSafeForStockDeduction(ded, targetUnit).safe) return;
+              const deductBack = convertRecipeQtyToStockUnit(ded.quantityRequired, ded.unit, targetUnit);
               updated[rawIndex] = {
                 ...rawProd,
                 currentStock: Number(Math.max(0, (rawProd.currentStock || 0) - deductBack).toFixed(4))
@@ -7192,6 +7302,37 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         }
         return updated;
       });
+
+      if (bomForRestore.length > 0) {
+        const { deductions } = expandRecipeIngredientsToStockDeductions({
+          ingredients: bomForRestore,
+          masterRecipes: latestMasterRecipes,
+          multiplier: actualRestoreQty
+        });
+        setStockItems(prevStock => {
+          let updatedStock = [...prevStock];
+          let hasChanges = false;
+          deductions.forEach(ded => {
+            const stockIdx = updatedStock.findIndex(s => s.id === ded.ingredientId);
+            if (stockIdx >= 0) {
+              const sItem = updatedStock[stockIdx];
+              if (sItem.trackStock !== false && isRecipeIngredientSafeForStockDeduction(ded, sItem.unit).safe) {
+                const deductBack = convertRecipeQtyToStockUnit(ded.quantityRequired, ded.unit, sItem.unit);
+                const newBal = Number(Math.max(0, Number(sItem.currentStock || 0) - deductBack).toFixed(4));
+                hasChanges = true;
+                updatedStock[stockIdx] = { ...sItem, currentStock: newBal, updatedAt: Date.now() };
+                if (db && restaurantId && restaurantId !== 'restro_guest') {
+                  setDoc(doc(db, 'restaurants', restaurantId, 'stock', sItem.id), { currentStock: newBal, updatedAt: Date.now() }, { merge: true }).catch(() => {});
+                }
+              }
+            }
+          });
+          if (hasChanges) {
+            localStorage.setItem('quickims_stock_items', JSON.stringify(updatedStock));
+          }
+          return updatedStock;
+        });
+      }
 
       // 2. Sync to Firestore kitchen_tickets collection
       try {
@@ -9388,30 +9529,60 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       }
 
       // If it's a finished dish with recipe ingredients or linked master recipe, also deplete underlying raw ingredients
-      const linkedMaster = masterRecipes.find(r => r.id === matchedProduct.linkedRecipeId);
+      const latestMasterRecipes = masterRecipesRef.current.length > 0 ? masterRecipesRef.current : masterRecipes;
+      const linkedMaster = latestMasterRecipes.find(r => r.id === matchedProduct.linkedRecipeId);
       const ingredientsToDeplete = (matchedProduct.recipeIngredients && matchedProduct.recipeIngredients.length > 0)
         ? matchedProduct.recipeIngredients
         : (linkedMaster ? linkedMaster.ingredients : []);
 
       if (ingredientsToDeplete.length > 0) {
+        const { deductions } = expandRecipeIngredientsToStockDeductions({
+          ingredients: ingredientsToDeplete,
+          masterRecipes: latestMasterRecipes,
+          multiplier: Number(recordData.quantity || 1)
+        });
+
         setProducts(prev => {
           let updated = [...prev];
-          ingredientsToDeplete.forEach(ing => {
-            if (ing.ingredientId && ing.trackStock !== false) {
-              updated = updated.map(p => {
-                if (p.id === ing.ingredientId) {
-                  const convertedQty = convertRecipeQtyToStockUnit(ing.quantityRequired || 0, ing.unit, p.unit || p.baseUnitSymbol);
-                  const deduction = convertedQty * recordData.quantity;
-                  return {
-                    ...p,
-                    currentStock: Number(Math.max(0, (p.currentStock || 0) - deduction).toFixed(4))
-                  };
-                }
-                return p;
-              });
-            }
+          deductions.forEach(ded => {
+            updated = updated.map(p => {
+              if (p.id === ded.ingredientId) {
+                const targetUnit = p.unit || p.baseUnitSymbol;
+                if (!isRecipeIngredientSafeForStockDeduction(ded, targetUnit).safe) return p;
+                const deduction = convertRecipeQtyToStockUnit(ded.quantityRequired, ded.unit, targetUnit);
+                return {
+                  ...p,
+                  currentStock: Number(Math.max(0, (p.currentStock || 0) - deduction).toFixed(4))
+                };
+              }
+              return p;
+            });
           });
           return updated;
+        });
+
+        setStockItems(prevStock => {
+          let updatedStock = [...prevStock];
+          let hasChanges = false;
+          deductions.forEach(ded => {
+            const stockIdx = updatedStock.findIndex(s => s.id === ded.ingredientId);
+            if (stockIdx >= 0) {
+              const sItem = updatedStock[stockIdx];
+              if (sItem.trackStock !== false && isRecipeIngredientSafeForStockDeduction(ded, sItem.unit).safe) {
+                const deduction = convertRecipeQtyToStockUnit(ded.quantityRequired, ded.unit, sItem.unit);
+                const newBal = Number(Math.max(0, Number(sItem.currentStock || 0) - deduction).toFixed(4));
+                hasChanges = true;
+                updatedStock[stockIdx] = { ...sItem, currentStock: newBal, updatedAt: Date.now() };
+                if (db && restaurantId && restaurantId !== 'restro_guest') {
+                  setDoc(doc(db, 'restaurants', restaurantId, 'stock', sItem.id), { currentStock: newBal, updatedAt: Date.now() }, { merge: true }).catch(() => {});
+                }
+              }
+            }
+          });
+          if (hasChanges) {
+            localStorage.setItem('quickims_stock_items', JSON.stringify(updatedStock));
+          }
+          return updatedStock;
         });
       }
     }
@@ -9453,23 +9624,73 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   // Kitchen Master Recipes & Batch Preps
-  const addMasterRecipe = async (recipeData: Omit<KitchenMasterRecipe, 'id' | 'createdAt' | 'updatedAt'>) => {
+  const addMasterRecipe = async (recipeData: Omit<KitchenMasterRecipe, 'id' | 'createdAt' | 'updatedAt'> & { id?: string }) => {
+    const now = Date.now();
     const newRecipe: KitchenMasterRecipe = {
       ...recipeData,
-      id: `rec-${Date.now()}`,
-      createdAt: Date.now(),
-      updatedAt: Date.now()
+      id: recipeData.id || `rec-${now}-${Math.random().toString(36).substring(2, 6)}`,
+      createdAt: now,
+      updatedAt: now
     };
-    setMasterRecipes(prev => [newRecipe, ...prev]);
+    setMasterRecipes(prev => {
+      const updated = [newRecipe, ...prev];
+      masterRecipesRef.current = updated;
+      localStorage.setItem('quickims_master_recipes', JSON.stringify(updated));
+      return updated;
+    });
     if (db && restaurantId && restaurantId !== 'restro_guest') {
       setDoc(doc(db, 'restaurants', restaurantId, 'master_recipes', newRecipe.id), sanitizeForFirestore({ ...newRecipe, restaurantId })).catch(() => {});
     }
     return newRecipe;
   };
 
+  const addMasterRecipesBatch = async (
+    recipesData: (Omit<KitchenMasterRecipe, 'id' | 'createdAt' | 'updatedAt'> & { id?: string })[]
+  ): Promise<KitchenMasterRecipe[]> => {
+    if (!recipesData || recipesData.length === 0) return [];
+    const now = Date.now();
+    const newRecipes: KitchenMasterRecipe[] = recipesData.map((data, idx) => ({
+      ...data,
+      id: data.id || `rec-${now}-${idx}-${Math.random().toString(36).substring(2, 6)}`,
+      createdAt: now + idx,
+      updatedAt: now + idx
+    }));
+
+    setMasterRecipes(prev => {
+      const newIds = new Set(newRecipes.map(r => r.id));
+      const updated = [...newRecipes, ...prev.filter(r => !newIds.has(r.id))];
+      masterRecipesRef.current = updated;
+      localStorage.setItem('quickims_master_recipes', JSON.stringify(updated));
+      return updated;
+    });
+
+    if (db && restaurantId && restaurantId !== 'restro_guest') {
+      try {
+        const chunk = 400;
+        for (let i = 0; i < newRecipes.length; i += chunk) {
+          const slice = newRecipes.slice(i, i + chunk);
+          const batch = writeBatch(db);
+          slice.forEach(r => {
+            batch.set(doc(db, 'restaurants', restaurantId, 'master_recipes', r.id), sanitizeForFirestore({ ...r, restaurantId }));
+          });
+          await batch.commit();
+        }
+      } catch (e) {
+        console.warn('Firestore bulk master_recipes write warning (saved locally):', e);
+      }
+    }
+
+    return newRecipes;
+  };
+
   const updateMasterRecipe = async (id: string, updates: Partial<KitchenMasterRecipe>) => {
     const updatedAt = Date.now();
-    setMasterRecipes(prev => prev.map(r => r.id === id ? { ...r, ...updates, updatedAt } : r));
+    setMasterRecipes(prev => {
+      const updated = prev.map(r => r.id === id ? { ...r, ...updates, updatedAt } : r);
+      masterRecipesRef.current = updated;
+      localStorage.setItem('quickims_master_recipes', JSON.stringify(updated));
+      return updated;
+    });
     if (db && restaurantId && restaurantId !== 'restro_guest') {
       setDoc(doc(db, 'restaurants', restaurantId, 'master_recipes', id), sanitizeForFirestore({ ...updates, restaurantId, updatedAt }), { merge: true }).catch(() => {});
     }
@@ -9488,8 +9709,56 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }
   };
 
+  const updateMasterRecipesBatch = async (
+    updatesList: { id: string; updates: Partial<KitchenMasterRecipe> }[]
+  ) => {
+    if (!updatesList || updatesList.length === 0) return;
+    const updatedAt = Date.now();
+    const updateMap = new Map<string, Partial<KitchenMasterRecipe>>();
+    updatesList.forEach(entry => {
+      if (entry && entry.id) updateMap.set(entry.id, entry.updates);
+    });
+    if (updateMap.size === 0) return;
+
+    setMasterRecipes(prev => {
+      const updated = prev.map(r => {
+        const patch = updateMap.get(r.id);
+        return patch ? { ...r, ...patch, updatedAt } : r;
+      });
+      masterRecipesRef.current = updated;
+      localStorage.setItem('quickims_master_recipes', JSON.stringify(updated));
+      return updated;
+    });
+
+    if (db && restaurantId && restaurantId !== 'restro_guest') {
+      try {
+        const entries = Array.from(updateMap.entries());
+        const chunk = 400;
+        for (let i = 0; i < entries.length; i += chunk) {
+          const slice = entries.slice(i, i + chunk);
+          const batch = writeBatch(db);
+          slice.forEach(([id, patch]) => {
+            batch.set(
+              doc(db, 'restaurants', restaurantId, 'master_recipes', id),
+              sanitizeForFirestore({ ...patch, restaurantId, updatedAt }),
+              { merge: true }
+            );
+          });
+          await batch.commit();
+        }
+      } catch (e) {
+        console.warn('Firestore bulk master_recipes update warning (saved locally):', e);
+      }
+    }
+  };
+
   const deleteMasterRecipe = async (id: string) => {
-    setMasterRecipes(prev => prev.filter(r => r.id !== id));
+    setMasterRecipes(prev => {
+      const updated = prev.filter(r => r.id !== id);
+      masterRecipesRef.current = updated;
+      localStorage.setItem('quickims_master_recipes', JSON.stringify(updated));
+      return updated;
+    });
     if (db && restaurantId && restaurantId !== 'restro_guest') {
       deleteDoc(doc(db, 'restaurants', restaurantId, 'master_recipes', id)).catch(() => {});
     }
@@ -9930,7 +10199,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         // Kitchen Master Recipes
         masterRecipes,
         addMasterRecipe,
+        addMasterRecipesBatch,
         updateMasterRecipe,
+        updateMasterRecipesBatch,
         deleteMasterRecipe,
 
         // Thermal Printers & Hardware

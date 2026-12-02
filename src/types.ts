@@ -612,16 +612,20 @@ export interface StockItem {
 }
 
 export interface RecipeIngredient {
-  ingredientId: string; // Reference to StockItem.id (raw stock item)
+  ingredientId: string; // Reference to StockItem.id or KitchenMasterRecipe.id
   ingredientName: string;
+  ingredientType?: 'stock' | 'sub_recipe'; // Raw pantry stock item vs in-house prep sub-recipe
   category?: string; // Ingredient category
+  prepStage?: string; // Optional stage/section label inside a recipe (e.g. "BEFORE", "AFTER")
   quantityRequired: number; // In recipe `unit`
-  unit: string; // e.g. "g", "ml", "pcs", "kg", "L"
-  stockUnit?: string; // Base tracking unit of linked StockItem (used for kg<->g / L<->ml deduction conversion)
+  unit: string; // e.g. "g", "ml", "pcs", "kg", "L", or "" when missing UOM
+  stockUnit?: string; // Base tracking unit of linked StockItem or Sub-Recipe yieldUnit
   costPerUnit: number; // Cost per 1 recipe `unit`
   totalCost: number;
   currentStock?: number;
   trackStock?: boolean;
+  uomMissing?: boolean; // Explicit flag when UOM is blank/unassigned (never silently guessed)
+  warningNote?: string; // Human-readable warning shown in UI
 }
 
 export interface MenuItemModifier {
@@ -1006,16 +1010,21 @@ export interface StaffShiftDefinition {
 
 export interface KitchenMasterRecipe {
   id: string;
-  name: string; // e.g. "Signature House Entree (1 portion)", "House Gravy Base (1 L)"
+  name: string; // e.g. "Pizza Dough", "House Gravy Base (1 L)"
   category: string; // e.g. "Main Course", "Curry & Gravy", "Beverage Base", "Bakery", "General"
   type: 'portion_prep' | 'batch_base'; // portion prep (1 plate) or batch prep (e.g. 5kg / 10L)
-  yieldQuantity: number; // e.g. 1 portion or 10 portions
-  yieldUnit: string; // e.g. "portion", "plate", "kg", "L"
+  yieldQuantity: number; // e.g. 1 batch or 2.65 kg
+  yieldUnit: string; // e.g. "batch", "portion", "plate", "kg", "L"
+  yieldMissing?: boolean; // True when imported without an explicit batch yield
   ingredients: RecipeIngredient[];
   totalCost: number;
   costPerYieldUnit: number;
+  targetFoodCostPercent?: number;
   description?: string;
   prepTimeMinutes?: number;
+  warnings?: string[]; // Non-blocking data quality notices (e.g., Missing UOM, Missing Batch Yield)
+  needsReview?: boolean;
+  sourceSheet?: string;
   createdAt: number;
   updatedAt: number;
 }

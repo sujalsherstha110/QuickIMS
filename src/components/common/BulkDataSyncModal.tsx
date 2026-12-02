@@ -11,6 +11,7 @@ import {
   ParsedBulkWorkbook,
   RecipeSyncMode,
   StockQtyPolicy,
+  UnpricedCardMode,
   buildBulkSyncPlan,
   downloadFullCatalogWorkbook,
   downloadRecipesFile,
@@ -34,10 +35,13 @@ export const BulkDataSyncModal: React.FC<BulkDataSyncModalProps> = ({
   const {
     products,
     stockItems,
+    masterRecipes,
     addProductsBatch,
     updateProductsBatch,
     addStockItemsBatch,
     updateStockItemsBatch,
+    addMasterRecipesBatch,
+    updateMasterRecipesBatch,
     menuHierarchy,
     updateMenuHierarchy
   } = useApp();
@@ -53,11 +57,13 @@ export const BulkDataSyncModal: React.FC<BulkDataSyncModalProps> = ({
   const [recipeSyncMode, setRecipeSyncMode] = useState<RecipeSyncMode>('replace_listed_dishes');
   const [autoCreateMissingIngredients, setAutoCreateMissingIngredients] = useState(true);
   const [includeMenuUpdates, setIncludeMenuUpdates] = useState(true);
+  const [unpricedCardModes, setUnpricedCardModes] = useState<Record<string, UnpricedCardMode>>({});
   const [previewSection, setPreviewSection] = useState<'recipes' | 'stocks' | 'menu'>(
     initialFocus === 'stocks' ? 'stocks' : 'recipes'
   );
 
   const [selectedRecipeKeys, setSelectedRecipeKeys] = useState<Set<string>>(new Set());
+  const [selectedSubRecipeKeys, setSelectedSubRecipeKeys] = useState<Set<string>>(new Set());
   const [selectedStockKeys, setSelectedStockKeys] = useState<Set<string>>(new Set());
   const [selectedMenuKeys, setSelectedMenuKeys] = useState<Set<string>>(new Set());
 
@@ -70,6 +76,8 @@ export const BulkDataSyncModal: React.FC<BulkDataSyncModalProps> = ({
       parsed: parsedWorkbook,
       existingProducts: products || [],
       existingStocks: stockItems || [],
+      existingMasterRecipes: masterRecipes || [],
+      unpricedCardModes,
       stockQtyPolicy,
       recipeSyncMode,
       autoCreateMissingIngredients,
@@ -79,6 +87,8 @@ export const BulkDataSyncModal: React.FC<BulkDataSyncModalProps> = ({
     parsedWorkbook,
     products,
     stockItems,
+    masterRecipes,
+    unpricedCardModes,
     stockQtyPolicy,
     recipeSyncMode,
     autoCreateMissingIngredients,
@@ -89,6 +99,7 @@ export const BulkDataSyncModal: React.FC<BulkDataSyncModalProps> = ({
   useEffect(() => {
     if (!plan) {
       setSelectedRecipeKeys(new Set());
+      setSelectedSubRecipeKeys(new Set());
       setSelectedStockKeys(new Set());
       setSelectedMenuKeys(new Set());
       return;
@@ -98,6 +109,13 @@ export const BulkDataSyncModal: React.FC<BulkDataSyncModalProps> = ({
     plan.recipeActions.forEach(r => {
       if (r.action === 'update' && r.nextIngredients.length > 0) {
         rKeys.add(r.dishId);
+      }
+    });
+
+    const subKeys = new Set<string>();
+    plan.subRecipeActions.forEach(sr => {
+      if (sr.action === 'create' || sr.action === 'update') {
+        subKeys.add(sr.recipeId);
       }
     });
 
@@ -119,6 +137,7 @@ export const BulkDataSyncModal: React.FC<BulkDataSyncModalProps> = ({
     });
 
     setSelectedRecipeKeys(rKeys);
+    setSelectedSubRecipeKeys(subKeys);
     setSelectedStockKeys(sKeys);
     setSelectedMenuKeys(mKeys);
   }, [plan]);
@@ -171,6 +190,15 @@ export const BulkDataSyncModal: React.FC<BulkDataSyncModalProps> = ({
     });
   };
 
+  const toggleSubRecipeSelection = (recipeId: string) => {
+    setSelectedSubRecipeKeys(prev => {
+      const next = new Set(prev);
+      if (next.has(recipeId)) next.delete(recipeId);
+      else next.add(recipeId);
+      return next;
+    });
+  };
+
   const toggleStockSelection = (key: string) => {
     setSelectedStockKeys(prev => {
       const next = new Set(prev);
@@ -192,6 +220,9 @@ export const BulkDataSyncModal: React.FC<BulkDataSyncModalProps> = ({
         actionableStockCount: 0,
         selectedRecipeUpdate: 0,
         actionableRecipeCount: 0,
+        selectedSubRecipeCreate: 0,
+        selectedSubRecipeUpdate: 0,
+        actionableSubRecipeCount: 0,
         totalSelected: 0
       };
     }
@@ -237,13 +268,28 @@ export const BulkDataSyncModal: React.FC<BulkDataSyncModalProps> = ({
       }
     });
 
+    let selectedSubRecipeCreate = 0;
+    let selectedSubRecipeUpdate = 0;
+    let actionableSubRecipeCount = 0;
+    plan.subRecipeActions.forEach(sr => {
+      if (sr.action === 'create' || sr.action === 'update') {
+        actionableSubRecipeCount++;
+        if (selectedSubRecipeKeys.has(sr.recipeId)) {
+          if (sr.action === 'create') selectedSubRecipeCreate++;
+          else selectedSubRecipeUpdate++;
+        }
+      }
+    });
+
     const totalSelected =
       selectedMenuCreate +
       selectedMenuUpdate +
       selectedStockCreate +
       selectedStockUpdate +
       selectedAutoCreate +
-      selectedRecipeUpdate;
+      selectedRecipeUpdate +
+      selectedSubRecipeCreate +
+      selectedSubRecipeUpdate;
 
     return {
       selectedMenuCreate,
@@ -255,14 +301,18 @@ export const BulkDataSyncModal: React.FC<BulkDataSyncModalProps> = ({
       actionableStockCount,
       selectedRecipeUpdate,
       actionableRecipeCount,
+      selectedSubRecipeCreate,
+      selectedSubRecipeUpdate,
+      actionableSubRecipeCount,
       totalSelected
     };
-  }, [plan, selectedMenuKeys, selectedStockKeys, selectedRecipeKeys]);
+  }, [plan, selectedMenuKeys, selectedStockKeys, selectedRecipeKeys, selectedSubRecipeKeys]);
 
   if (!isOpen) return null;
 
   const handleFileSelected = async (file: File) => {
     setFeedback(null);
+    setUnpricedCardModes({});
     const lower = file.name.toLowerCase();
     if (!lower.endsWith('.xlsx') && !lower.endsWith('.xls') && !lower.endsWith('.csv') && !lower.endsWith('.txt')) {
       setFeedback({ type: 'error', message: 'Please upload an Excel (.xlsx / .xls) or CSV (.csv) file.' });
@@ -398,7 +448,22 @@ export const BulkDataSyncModal: React.FC<BulkDataSyncModalProps> = ({
         await updateStockItemsBatch(stockUpdates);
       }
 
-      // 3. Apply Selected Recipe BOM Updates on Listed Dishes ONLY
+      // 3. Apply Selected Prep / Sub-Recipes (stored in master_recipes, hidden from POS menu)
+      const subCreates = plan.subRecipeActions
+        .filter(s => s.action === 'create' && s.payload && selectedSubRecipeKeys.has(s.recipeId))
+        .map(s => s.payload!);
+      const subUpdates = plan.subRecipeActions
+        .filter(s => s.action === 'update' && s.updatePatch && selectedSubRecipeKeys.has(s.recipeId))
+        .map(s => ({ id: s.recipeId, updates: s.updatePatch! }));
+
+      if (subCreates.length > 0) {
+        await addMasterRecipesBatch(subCreates);
+      }
+      if (subUpdates.length > 0) {
+        await updateMasterRecipesBatch(subUpdates);
+      }
+
+      // 4. Apply Selected Recipe BOM Updates on Listed Dishes ONLY
       const recipeUpdates = plan.recipeActions
         .filter(
           r =>
@@ -426,8 +491,11 @@ export const BulkDataSyncModal: React.FC<BulkDataSyncModalProps> = ({
       if (stockCreates.length + stockUpdates.length > 0) {
         parts.push(`Stocks (${stockCreates.length} added, ${stockUpdates.length} updated)`);
       }
+      if (subCreates.length + subUpdates.length > 0) {
+        parts.push(`Prep / Sub-Recipes (${subCreates.length} added, ${subUpdates.length} updated)`);
+      }
       if (recipeUpdates.length > 0) {
-        parts.push(`Recipes (${recipeUpdates.length} dishes updated)`);
+        parts.push(`Dish Recipes (${recipeUpdates.length} updated)`);
       }
 
       setFeedback({
@@ -719,11 +787,15 @@ export const BulkDataSyncModal: React.FC<BulkDataSyncModalProps> = ({
               {/* Summary Strip */}
               <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 text-xs">
                 <div className="p-3 rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900">
-                  <div className="text-3xs font-bold text-slate-400 uppercase">Recipes BOM</div>
+                  <div className="text-3xs font-bold text-slate-400 uppercase">Dish &amp; Prep Recipes</div>
                   <div className="text-sm font-black text-blue-600 mt-0.5">
-                    {selectionStats.selectedRecipeUpdate} / {selectionStats.actionableRecipeCount} selected
+                    {selectionStats.selectedRecipeUpdate + selectionStats.selectedSubRecipeCreate + selectionStats.selectedSubRecipeUpdate} / {selectionStats.actionableRecipeCount + selectionStats.actionableSubRecipeCount} selected
                   </div>
-                  <div className="text-3xs text-slate-500">{plan.summary.recipeDishesUnchanged} unchanged</div>
+                  <div className="text-3xs text-slate-500">
+                    {plan.subRecipeActions.length > 0
+                      ? `${selectionStats.selectedSubRecipeCreate + selectionStats.selectedSubRecipeUpdate} prep • ${plan.summary.recipeDishesUnchanged + plan.summary.subRecipeUnchanged} unchanged`
+                      : `${plan.summary.recipeDishesUnchanged} unchanged`}
+                  </div>
                 </div>
 
                 <div className="p-3 rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900">
@@ -747,7 +819,7 @@ export const BulkDataSyncModal: React.FC<BulkDataSyncModalProps> = ({
                   <div className={`text-sm font-black mt-0.5 ${plan.summary.warningsCount > 0 ? 'text-amber-600' : 'text-emerald-600'}`}>
                     {plan.summary.warningsCount} notice{plan.summary.warningsCount === 1 ? '' : 's'}
                   </div>
-                  <div className="text-3xs text-slate-500">Unchecked &amp; unlisted stay safe</div>
+                  <div className="text-3xs text-slate-500">Missing UOM &amp; yield flagged safely</div>
                 </div>
               </div>
 
@@ -764,7 +836,9 @@ export const BulkDataSyncModal: React.FC<BulkDataSyncModalProps> = ({
                     }`}
                   >
                     <BookOpen className="w-3.5 h-3.5" />
-                    <span>Recipes ({selectionStats.selectedRecipeUpdate}/{plan.recipeActions.length})</span>
+                    <span>
+                      Recipes ({selectionStats.selectedRecipeUpdate + selectionStats.selectedSubRecipeCreate + selectionStats.selectedSubRecipeUpdate}/{plan.recipeActions.length + plan.subRecipeActions.length})
+                    </span>
                   </button>
                   <button
                     type="button"
@@ -796,23 +870,30 @@ export const BulkDataSyncModal: React.FC<BulkDataSyncModalProps> = ({
 
                 {/* Per-Tab Quick Bulk Select Actions */}
                 <div className="flex items-center gap-1.5 flex-wrap text-3xs">
-                  {previewSection === 'recipes' && selectionStats.actionableRecipeCount > 0 && (
+                  {previewSection === 'recipes' && (selectionStats.actionableRecipeCount + selectionStats.actionableSubRecipeCount) > 0 && (
                     <>
                       <button
                         type="button"
                         onClick={() => {
-                          const all = new Set<string>();
+                          const allDishes = new Set<string>();
                           const addMenuKeys: string[] = [];
                           plan.recipeActions.forEach(r => {
                             if (r.action === 'update' && r.nextIngredients.length > 0) {
-                              all.add(r.dishId);
+                              allDishes.add(r.dishId);
                               if (r.isNewDishFromFile) {
                                 const mk = menuKeyByNewDishId.get(r.dishId);
                                 if (mk) addMenuKeys.push(mk);
                               }
                             }
                           });
-                          setSelectedRecipeKeys(all);
+                          const allSubs = new Set<string>();
+                          plan.subRecipeActions.forEach(sr => {
+                            if (sr.action === 'create' || sr.action === 'update') {
+                              allSubs.add(sr.recipeId);
+                            }
+                          });
+                          setSelectedRecipeKeys(allDishes);
+                          setSelectedSubRecipeKeys(allSubs);
                           if (addMenuKeys.length > 0) {
                             setSelectedMenuKeys(prev => {
                               const next = new Set(prev);
@@ -823,11 +904,14 @@ export const BulkDataSyncModal: React.FC<BulkDataSyncModalProps> = ({
                         }}
                         className="px-2 py-1 rounded-lg bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-800 font-bold hover:bg-indigo-100 cursor-pointer"
                       >
-                        Select All ({selectionStats.actionableRecipeCount})
+                        Select All ({selectionStats.actionableRecipeCount + selectionStats.actionableSubRecipeCount})
                       </button>
                       <button
                         type="button"
-                        onClick={() => setSelectedRecipeKeys(new Set())}
+                        onClick={() => {
+                          setSelectedRecipeKeys(new Set());
+                          setSelectedSubRecipeKeys(new Set());
+                        }}
                         className="px-2 py-1 rounded-lg bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 border border-slate-200 dark:border-slate-700 font-bold hover:bg-slate-200 cursor-pointer"
                       >
                         Deselect All
@@ -995,10 +1079,11 @@ export const BulkDataSyncModal: React.FC<BulkDataSyncModalProps> = ({
                         <th className="p-2.5 w-9 text-center">
                           <input
                             type="checkbox"
-                            disabled={selectionStats.actionableRecipeCount === 0}
+                            disabled={(selectionStats.actionableRecipeCount + selectionStats.actionableSubRecipeCount) === 0}
                             checked={
-                              selectionStats.actionableRecipeCount > 0 &&
-                              selectionStats.selectedRecipeUpdate === selectionStats.actionableRecipeCount
+                              (selectionStats.actionableRecipeCount + selectionStats.actionableSubRecipeCount) > 0 &&
+                              (selectionStats.selectedRecipeUpdate + selectionStats.selectedSubRecipeCreate + selectionStats.selectedSubRecipeUpdate) ===
+                                (selectionStats.actionableRecipeCount + selectionStats.actionableSubRecipeCount)
                             }
                             onChange={(e) => {
                               if (e.target.checked) {
@@ -1013,7 +1098,12 @@ export const BulkDataSyncModal: React.FC<BulkDataSyncModalProps> = ({
                                     }
                                   }
                                 });
+                                const allSubs = new Set<string>();
+                                plan.subRecipeActions.forEach(sr => {
+                                  if (sr.action === 'create' || sr.action === 'update') allSubs.add(sr.recipeId);
+                                });
                                 setSelectedRecipeKeys(all);
+                                setSelectedSubRecipeKeys(allSubs);
                                 if (addMenuKeys.length > 0) {
                                   setSelectedMenuKeys(prev => {
                                     const next = new Set(prev);
@@ -1023,73 +1113,229 @@ export const BulkDataSyncModal: React.FC<BulkDataSyncModalProps> = ({
                                 }
                               } else {
                                 setSelectedRecipeKeys(new Set());
+                                setSelectedSubRecipeKeys(new Set());
                               }
                             }}
-                            title="Select / deselect all recipe updates"
+                            title="Select / deselect all recipe & sub-recipe updates"
                             className="rounded accent-indigo-600 cursor-pointer"
                           />
                         </th>
                         <th className="p-2.5">Status</th>
-                        <th className="p-2.5">Dish</th>
+                        <th className="p-2.5">Dish / Prep Recipe</th>
                         <th className="p-2.5">Ingredients</th>
                         <th className="p-2.5 text-right">Est. Food Cost</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-                      {plan.recipeActions.length === 0 ? (
+                      {plan.recipeActions.length === 0 && plan.subRecipeActions.length === 0 ? (
                         <tr>
                           <td colSpan={5} className="p-6 text-center text-slate-400">No recipe rows in uploaded file.</td>
                         </tr>
-                      ) : plan.recipeActions.map((r, i) => {
-                        const isActionable = r.action === 'update' && r.nextIngredients.length > 0;
-                        const isChecked = isActionable && selectedRecipeKeys.has(r.dishId);
-                        return (
-                          <tr key={i} className={isActionable && !isChecked ? 'opacity-50 bg-slate-50/40 dark:bg-slate-900/30' : ''}>
-                            <td className="p-2.5 text-center">
-                              <input
-                                type="checkbox"
-                                disabled={!isActionable}
-                                checked={isChecked}
-                                onChange={() => toggleRecipeSelection(r.dishId, r.isNewDishFromFile)}
-                                title={isActionable ? 'Include this recipe update' : 'No changes to apply'}
-                                className={`rounded accent-indigo-600 ${isActionable ? 'cursor-pointer' : 'opacity-40 cursor-not-allowed'}`}
-                              />
-                            </td>
-                            <td className="p-2.5">
-                              <span className={`px-2 py-0.5 rounded-md text-3xs font-black uppercase ${
-                                isActionable && !isChecked
-                                  ? 'bg-slate-100 text-slate-500 dark:bg-slate-800 dark:text-slate-400'
-                                  : r.action === 'update'
-                                  ? 'bg-blue-100 text-blue-700 dark:bg-blue-950 dark:text-blue-300'
-                                  : r.action === 'warning'
-                                  ? 'bg-amber-100 text-amber-800 dark:bg-amber-950 dark:text-amber-300'
-                                  : 'bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-400'
-                              }`}>
-                                {isActionable && !isChecked ? 'SKIPPED' : r.action}
-                              </span>
-                            </td>
-                            <td className="p-2.5 font-bold text-slate-900 dark:text-slate-100">
-                              <div>{r.dishName}</div>
-                              {r.warnings.length > 0 && (
-                                <div className="text-3xs text-amber-600 font-normal">{r.warnings.join(' ')}</div>
-                              )}
-                            </td>
-                            <td className="p-2.5 text-2xs text-slate-600 dark:text-slate-300">
-                              {r.nextIngredients.length > 0
-                                ? r.nextIngredients.map(ing => `${ing.ingredientName} (${ing.quantityRequired} ${ing.unit})`).join(', ')
-                                : '—'}
-                              {r.autoCreatedIngredientNames.length > 0 && (
-                                <div className="text-3xs text-emerald-600 font-semibold">
-                                  + Auto-create stock: {r.autoCreatedIngredientNames.join(', ')}
-                                </div>
-                              )}
-                            </td>
-                            <td className="p-2.5 text-right font-mono font-bold">
-                              {r.nextTotalCost > 0 ? formatNPR(r.nextTotalCost) : '—'}
-                            </td>
-                          </tr>
-                        );
-                      })}
+                      ) : (
+                        <>
+                          {plan.subRecipeActions.map((sr) => {
+                            const isActionable = sr.action === 'create' || sr.action === 'update';
+                            const isChecked = isActionable && selectedSubRecipeKeys.has(sr.recipeId);
+                            return (
+                              <tr key={`sub-${sr.recipeId}`} className={isActionable && !isChecked ? 'opacity-50 bg-slate-50/40 dark:bg-slate-900/30' : 'bg-purple-50/20 dark:bg-purple-950/10'}>
+                                <td className="p-2.5 text-center">
+                                  <input
+                                    type="checkbox"
+                                    disabled={!isActionable}
+                                    checked={isChecked}
+                                    onChange={() => toggleSubRecipeSelection(sr.recipeId)}
+                                    title={isActionable ? 'Include this Prep / Sub-Recipe' : 'No changes to apply'}
+                                    className={`rounded accent-purple-600 ${isActionable ? 'cursor-pointer' : 'opacity-40 cursor-not-allowed'}`}
+                                  />
+                                </td>
+                                <td className="p-2.5">
+                                  <span className={`px-2 py-0.5 rounded-md text-3xs font-black uppercase ${
+                                    isActionable && !isChecked
+                                      ? 'bg-slate-100 text-slate-500 dark:bg-slate-800 dark:text-slate-400'
+                                      : sr.action === 'create'
+                                      ? 'bg-purple-100 text-purple-700 dark:bg-purple-950 dark:text-purple-300'
+                                      : sr.action === 'update'
+                                      ? 'bg-blue-100 text-blue-700 dark:bg-blue-950 dark:text-blue-300'
+                                      : 'bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-400'
+                                  }`}>
+                                    {isActionable && !isChecked ? 'SKIPPED' : sr.action}
+                                  </span>
+                                </td>
+                                <td className="p-2.5 font-bold text-slate-900 dark:text-slate-100">
+                                  <div className="flex items-center gap-1.5 flex-wrap">
+                                    <span>{sr.name}</span>
+                                    <span className="px-1.5 py-0.5 rounded bg-purple-100 dark:bg-purple-950 text-purple-700 dark:text-purple-300 text-3xs font-bold">
+                                      Prep / Sub-Recipe
+                                    </span>
+                                  </div>
+                                  <div className="mt-1 flex items-center gap-2 flex-wrap">
+                                    <select
+                                      value="sub_recipe"
+                                      onChange={(e) => {
+                                        const nextMode = e.target.value as UnpricedCardMode;
+                                        setUnpricedCardModes(prev => ({ ...prev, [sr.unpricedKey]: nextMode }));
+                                      }}
+                                      className="text-3xs font-semibold px-1.5 py-0.5 rounded border border-purple-200 dark:border-purple-800 bg-white dark:bg-slate-900 text-purple-700 dark:text-purple-300 cursor-pointer"
+                                    >
+                                      <option value="sub_recipe">Import as Prep / Sub-Recipe (Not on POS)</option>
+                                      <option value="menu_draft">Import as Draft Menu Dish (Rs. 0)</option>
+                                    </select>
+                                  </div>
+                                  {sr.warnings.length > 0 && (
+                                    <div className="text-3xs text-amber-600 font-normal mt-1 space-y-0.5">
+                                      {sr.warnings.map((w, wi) => (
+                                        <div key={wi} className="flex items-start gap-1">
+                                          <AlertTriangle className="w-3 h-3 shrink-0 mt-0.5" />
+                                          <span>{w}</span>
+                                        </div>
+                                      ))}
+                                    </div>
+                                  )}
+                                </td>
+                                <td className="p-2.5 text-2xs text-slate-600 dark:text-slate-300">
+                                  <div className="flex flex-wrap gap-1">
+                                    {sr.nextIngredients.map((ing, idx) => (
+                                      <span
+                                        key={idx}
+                                        className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded border text-3xs ${
+                                          ing.uomMissing || !ing.unit
+                                            ? 'bg-amber-50 dark:bg-amber-950/50 border-amber-300 dark:border-amber-700 text-amber-800 dark:text-amber-200'
+                                            : 'bg-slate-50 dark:bg-slate-800 border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300'
+                                        }`}
+                                      >
+                                        {ing.prepStage && (
+                                          <span className="font-bold text-3xs uppercase text-indigo-600 dark:text-indigo-400">
+                                            [{ing.prepStage}]
+                                          </span>
+                                        )}
+                                        <span>{ing.ingredientName}</span>
+                                        <span className="font-mono">
+                                          ({ing.quantityRequired}{ing.uomMissing || !ing.unit ? ' ⚠ Missing UOM' : ` ${ing.unit}`})
+                                        </span>
+                                      </span>
+                                    ))}
+                                  </div>
+                                  {sr.autoCreatedIngredientNames.length > 0 && (
+                                    <div className="text-3xs text-emerald-600 font-semibold mt-1">
+                                      + Auto-create stock: {sr.autoCreatedIngredientNames.join(', ')}
+                                    </div>
+                                  )}
+                                </td>
+                                <td className="p-2.5 text-right font-mono font-bold">
+                                  <div>{sr.nextTotalCost > 0 ? formatNPR(sr.nextTotalCost) : '—'}</div>
+                                  <div className={`text-3xs font-normal mt-0.5 ${sr.yieldMissing ? 'text-amber-600' : 'text-slate-500'}`}>
+                                    Yield: {sr.yieldQuantity} {sr.yieldUnit}{sr.yieldMissing ? ' (Missing)' : ''}
+                                  </div>
+                                </td>
+                              </tr>
+                            );
+                          })}
+
+                          {plan.recipeActions.map((r, i) => {
+                            const isActionable = r.action === 'update' && r.nextIngredients.length > 0;
+                            const isChecked = isActionable && selectedRecipeKeys.has(r.dishId);
+                            return (
+                              <tr key={`dish-${r.dishId}-${i}`} className={isActionable && !isChecked ? 'opacity-50 bg-slate-50/40 dark:bg-slate-900/30' : ''}>
+                                <td className="p-2.5 text-center">
+                                  <input
+                                    type="checkbox"
+                                    disabled={!isActionable}
+                                    checked={isChecked}
+                                    onChange={() => toggleRecipeSelection(r.dishId, r.isNewDishFromFile)}
+                                    title={isActionable ? 'Include this recipe update' : 'No changes to apply'}
+                                    className={`rounded accent-indigo-600 ${isActionable ? 'cursor-pointer' : 'opacity-40 cursor-not-allowed'}`}
+                                  />
+                                </td>
+                                <td className="p-2.5">
+                                  <span className={`px-2 py-0.5 rounded-md text-3xs font-black uppercase ${
+                                    isActionable && !isChecked
+                                      ? 'bg-slate-100 text-slate-500 dark:bg-slate-800 dark:text-slate-400'
+                                      : r.action === 'update'
+                                      ? 'bg-blue-100 text-blue-700 dark:bg-blue-950 dark:text-blue-300'
+                                      : r.action === 'warning'
+                                      ? 'bg-amber-100 text-amber-800 dark:bg-amber-950 dark:text-amber-300'
+                                      : 'bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-400'
+                                  }`}>
+                                    {isActionable && !isChecked ? 'SKIPPED' : r.action}
+                                  </span>
+                                </td>
+                                <td className="p-2.5 font-bold text-slate-900 dark:text-slate-100">
+                                  <div className="flex items-center gap-1.5 flex-wrap">
+                                    <span>{r.dishName}</span>
+                                    {r.isUnpricedCard && (
+                                      <span className="px-1.5 py-0.5 rounded bg-amber-100 dark:bg-amber-950 text-amber-800 dark:text-amber-300 text-3xs font-bold">
+                                        Draft Menu (Rs. 0)
+                                      </span>
+                                    )}
+                                  </div>
+                                  {r.isUnpricedCard && r.unpricedKey && (
+                                    <div className="mt-1">
+                                      <select
+                                        value="menu_draft"
+                                        onChange={(e) => {
+                                          const nextMode = e.target.value as UnpricedCardMode;
+                                          setUnpricedCardModes(prev => ({ ...prev, [r.unpricedKey!]: nextMode }));
+                                        }}
+                                        className="text-3xs font-semibold px-1.5 py-0.5 rounded border border-amber-200 dark:border-amber-800 bg-white dark:bg-slate-900 text-amber-800 dark:text-amber-300 cursor-pointer"
+                                      >
+                                        <option value="menu_draft">Import as Draft Menu Dish (Rs. 0)</option>
+                                        <option value="sub_recipe">Import as Prep / Sub-Recipe (Not on POS)</option>
+                                      </select>
+                                    </div>
+                                  )}
+                                  {r.warnings.length > 0 && (
+                                    <div className="text-3xs text-amber-600 font-normal mt-1 space-y-0.5">
+                                      {r.warnings.map((w, wi) => (
+                                        <div key={wi} className="flex items-start gap-1">
+                                          <AlertTriangle className="w-3 h-3 shrink-0 mt-0.5" />
+                                          <span>{w}</span>
+                                        </div>
+                                      ))}
+                                    </div>
+                                  )}
+                                </td>
+                                <td className="p-2.5 text-2xs text-slate-600 dark:text-slate-300">
+                                  {r.nextIngredients.length > 0 ? (
+                                    <div className="flex flex-wrap gap-1">
+                                      {r.nextIngredients.map((ing, idx) => (
+                                        <span
+                                          key={idx}
+                                          className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded border text-3xs ${
+                                            ing.uomMissing || !ing.unit
+                                              ? 'bg-amber-50 dark:bg-amber-950/50 border-amber-300 dark:border-amber-700 text-amber-800 dark:text-amber-200'
+                                              : ing.ingredientType === 'sub_recipe'
+                                              ? 'bg-purple-50 dark:bg-purple-950/40 border-purple-200 dark:border-purple-800 text-purple-800 dark:text-purple-200'
+                                              : 'bg-slate-50 dark:bg-slate-800 border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300'
+                                          }`}
+                                        >
+                                          {ing.ingredientType === 'sub_recipe' && (
+                                            <span className="font-bold text-3xs uppercase">[Prep]</span>
+                                          )}
+                                          {ing.prepStage && (
+                                            <span className="font-bold text-3xs uppercase">[{ing.prepStage}]</span>
+                                          )}
+                                          <span>{ing.ingredientName}</span>
+                                          <span className="font-mono">
+                                            ({ing.quantityRequired}{ing.uomMissing || !ing.unit ? ' ⚠ Missing UOM' : ` ${ing.unit}`})
+                                          </span>
+                                        </span>
+                                      ))}
+                                    </div>
+                                  ) : '—'}
+                                  {r.autoCreatedIngredientNames.length > 0 && (
+                                    <div className="text-3xs text-emerald-600 font-semibold mt-1">
+                                      + Auto-create stock: {r.autoCreatedIngredientNames.join(', ')}
+                                    </div>
+                                  )}
+                                </td>
+                                <td className="p-2.5 text-right font-mono font-bold">
+                                  {r.nextTotalCost > 0 ? formatNPR(r.nextTotalCost) : '—'}
+                                </td>
+                              </tr>
+                            );
+                          })}
+                        </>
+                      )}
                     </tbody>
                   </table>
                 )}
@@ -1286,7 +1532,12 @@ export const BulkDataSyncModal: React.FC<BulkDataSyncModalProps> = ({
                                 {isActionable && !isChecked ? 'SKIPPED' : m.action}
                               </span>
                             </td>
-                            <td className="p-2.5 font-bold text-slate-900 dark:text-slate-100">{m.row.name}</td>
+                            <td className="p-2.5 font-bold text-slate-900 dark:text-slate-100">
+                              <div>{m.row.name}</div>
+                              {m.warnings && m.warnings.length > 0 && (
+                                <div className="text-3xs text-amber-600 font-normal mt-0.5">{m.warnings.join(' ')}</div>
+                              )}
+                            </td>
                             <td className="p-2.5 text-2xs">{m.row.department} › {m.row.category}</td>
                             <td className="p-2.5 text-right font-mono font-bold">{formatNPR(m.row.price)}</td>
                             <td className="p-2.5 text-2xs text-slate-500">{m.changedFields.join(', ') || 'No changes'}</td>

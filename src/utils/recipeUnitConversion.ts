@@ -1,3 +1,5 @@
+import type { KitchenMasterRecipe, RecipeIngredient } from '../types';
+
 /**
  * Shared unit normalization, purchase-to-recipe unit conversion, and menu pricing helpers.
  * Keeps Pantry Stock in bulk units (kg, L, pcs) while letting Recipes use kitchen units (g, ml, pcs).
@@ -103,6 +105,147 @@ export const computeStockUnitCostFromRecipeLine = (
   const qtyInStock = convertRecipeQtyToStockUnit(qtyInRecipeUnit, recipeUnit, stockUnit || recipeUnit);
   if (qtyInStock <= 0 || lineTotalCost <= 0) return 0;
   return Number((lineTotalCost / qtyInStock).toFixed(6));
+};
+
+export const isRecipeIngredientSafeForStockDeduction = (
+  ingredient: {
+    unit?: string | null;
+    uomMissing?: boolean;
+    quantityRequired?: number;
+  },
+  targetUnit?: string | null
+): { safe: boolean; reason?: string } => {
+  if (ingredient.uomMissing) {
+    return { safe: false, reason: 'Missing UOM' };
+  }
+  const from = normalizeUnitSymbol(ingredient.unit);
+  if (!from) {
+    return { safe: false, reason: 'Missing UOM' };
+  }
+  const to = normalizeUnitSymbol(targetUnit);
+  if (to && getUnitConversionFactor(from, to) === null) {
+    return { safe: false, reason: `Incompatible unit (${from} vs ${to})` };
+  }
+  if (!Number.isFinite(Number(ingredient.quantityRequired || 0)) || Number(ingredient.quantityRequired || 0) <= 0) {
+    return { safe: false, reason: 'Zero quantity' };
+  }
+  return { safe: true };
+};
+
+export interface ExpandedStockDeduction {
+  ingredientId: string;
+  ingredientName: string;
+  quantityRequired: number;
+  unit: string;
+  stockUnit?: string;
+}
+
+export interface ExpandRecipeDeductionResult {
+  deductions: ExpandedStockDeduction[];
+  skippedWarnings: string[];
+}
+
+const normRecipeLookupKey = (name?: string | null): string =>
+  String(name || '').trim().toLowerCase().replace(/\s+/g, ' ');
+
+/**
+ * Recursively expands recipe BOM rows (including nested Prep / Sub-Recipes) into raw Stock/Product deductions.
+ * Strictly skips blank/missing-UOM rows, unverified batch yields, incompatible units, and circular references
+ * so pantry stock is NEVER falsely deducted.
+ */
+export const expandRecipeIngredientsToStockDeductions = (params: {
+  ingredients: RecipeIngredient[];
+  masterRecipes?: KitchenMasterRecipe[];
+  multiplier?: number;
+  visitedSubRecipeIds?: Set<string>;
+}): ExpandRecipeDeductionResult => {
+  const multiplier = Number(params.multiplier ?? 1);
+  if (!Number.isFinite(multiplier) || multiplier <= 0 || !Array.isArray(params.ingredients)) {
+    return { deductions: [], skippedWarnings: [] };
+  }
+
+  const byId = new Map<string, KitchenMasterRecipe>();
+  const byName = new Map<string, KitchenMasterRecipe>();
+  (params.masterRecipes || []).forEach(r => {
+    if (!r) return;
+    byId.set(r.id, r);
+    const k = normRecipeLookupKey(r.name);
+    if (k && !byName.has(k)) byName.set(k, r);
+  });
+
+  const visited = params.visitedSubRecipeIds || new Set<string>();
+  const deductions: ExpandedStockDeduction[] = [];
+  const skippedWarnings: string[] = [];
+
+  params.ingredients.forEach(ing => {
+    if (!ing || ing.trackStock === false) return;
+
+    const subMatch =
+      (ing.ingredientId ? byId.get(ing.ingredientId) : undefined) ||
+      (ing.ingredientType === 'sub_recipe' ? byName.get(normRecipeLookupKey(ing.ingredientName)) : undefined);
+
+    if (ing.ingredientType === 'sub_recipe' || subMatch) {
+      if (!subMatch) {
+        skippedWarnings.push(`${ing.ingredientName}: Sub-recipe reference missing`);
+        return;
+      }
+      if (visited.has(subMatch.id)) {
+        skippedWarnings.push(`${subMatch.name}: Circular sub-recipe reference skipped`);
+        return;
+      }
+      if (subMatch.yieldMissing || !subMatch.yieldQuantity || subMatch.yieldQuantity <= 0 || !normalizeUnitSymbol(subMatch.yieldUnit)) {
+        skippedWarnings.push(`${subMatch.name}: Batch yield missing — skipped stock deduction`);
+        return;
+      }
+      const safety = isRecipeIngredientSafeForStockDeduction(ing, subMatch.yieldUnit);
+      if (!safety.safe) {
+        skippedWarnings.push(`${subMatch.name}: ${safety.reason || 'Unsafe unit'} — skipped stock deduction`);
+        return;
+      }
+
+      const usedInYieldUnit = convertRecipeQtyToStockUnit(Number(ing.quantityRequired || 0), ing.unit, subMatch.yieldUnit);
+      const batchFraction = (usedInYieldUnit * multiplier) / Number(subMatch.yieldQuantity);
+      if (batchFraction <= 0 || !Number.isFinite(batchFraction)) return;
+
+      const nextVisited = new Set(visited);
+      nextVisited.add(subMatch.id);
+      const nested = expandRecipeIngredientsToStockDeductions({
+        ingredients: subMatch.ingredients || [],
+        masterRecipes: params.masterRecipes,
+        multiplier: batchFraction,
+        visitedSubRecipeIds: nextVisited
+      });
+      deductions.push(...nested.deductions);
+      skippedWarnings.push(...nested.skippedWarnings);
+      return;
+    }
+
+    if (ing.uomMissing || !normalizeUnitSymbol(ing.unit)) {
+      skippedWarnings.push(`${ing.ingredientName}: Missing UOM — skipped stock deduction`);
+      return;
+    }
+
+    if (!ing.ingredientId) {
+      skippedWarnings.push(`${ing.ingredientName}: Unlinked ingredient — skipped stock deduction`);
+      return;
+    }
+
+    const safety = isRecipeIngredientSafeForStockDeduction(ing, ing.stockUnit);
+    if (!safety.safe) {
+      skippedWarnings.push(`${ing.ingredientName}: ${safety.reason || 'Unsafe unit'} — skipped stock deduction`);
+      return;
+    }
+
+    deductions.push({
+      ingredientId: ing.ingredientId,
+      ingredientName: ing.ingredientName,
+      quantityRequired: Number((Number(ing.quantityRequired || 0) * multiplier).toFixed(6)),
+      unit: ing.unit,
+      stockUnit: ing.stockUnit
+    });
+  });
+
+  return { deductions, skippedWarnings };
 };
 
 /**
