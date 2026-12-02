@@ -6130,51 +6130,50 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   const updateTableStatus = async (tableId: string, status: DiningTable['status'], meta?: Partial<DiningTable>) => {
-    setDiningTables(prev => {
-      const next = prev.map(t => {
-        if (t.id === tableId) {
-          return {
-            ...t,
-            status,
-            ...(meta || {}),
-            openedAt: status === 'seated' && !t.openedAt ? Date.now() : t.openedAt
-          };
-        }
-        return t;
-      });
-      syncLiveTablesToFirestore(next, tableDrafts);
-      localStorage.setItem('quickims_tables', JSON.stringify(next));
-      localStorage.setItem('restro_tables', JSON.stringify(next));
-      return next;
+    const currentTables = diningTablesRef.current.length > 0 ? diningTablesRef.current : diningTables;
+    const next = currentTables.map(t => {
+      if (t.id === tableId) {
+        return {
+          ...t,
+          status,
+          ...(meta || {}),
+          openedAt: status === 'seated' && !t.openedAt ? Date.now() : t.openedAt
+        };
+      }
+      return t;
     });
+    diningTablesRef.current = next;
+    setDiningTables(next);
+    syncLiveTablesToFirestore(next, tableDraftsRef.current).catch(() => null);
   };
 
   const assignTableGuests = async (tableId: string, guestsCount: number, waiterName?: string, actingStaff?: StaffMember | null) => {
     const operator = resolveActiveOperator(activePOSStaff, activeStaffUser);
     const preferredStaff = actingStaff || operator;
     const operatorOrUserName = preferredStaff?.name || resolveOperatorIdentity(activePOSStaff, activeStaffUser, currentUser).operatorName;
+    const currentTables = diningTablesRef.current.length > 0 ? diningTablesRef.current : diningTables;
     let targetTableNumber = tableId;
-    setDiningTables(prev => {
-      const next = prev.map(t => {
-        if (t.id === tableId) {
-          targetTableNumber = t.tableNumber || tableId;
-          const cleanIncomingWaiter = waiterName && !(preferredStaff && isPlaceholderOperatorName(waiterName)) ? waiterName : undefined;
-          const cleanExistingWaiter = t.assignedWaiter && !(preferredStaff && isPlaceholderOperatorName(t.assignedWaiter)) ? t.assignedWaiter : undefined;
-          return {
-            ...t,
-            status: 'seated' as const,
-            currentGuests: guestsCount,
-            assignedWaiter: cleanIncomingWaiter || cleanExistingWaiter || operatorOrUserName,
-            openedAt: t.openedAt || Date.now()
-          };
-        }
-        return t;
-      });
-      syncLiveTablesToFirestore(next, tableDrafts);
-      localStorage.setItem('quickims_tables', JSON.stringify(next));
-      localStorage.setItem('restro_tables', JSON.stringify(next));
-      return next;
+
+    const next = currentTables.map(t => {
+      if (t.id === tableId) {
+        targetTableNumber = t.tableNumber || tableId;
+        const cleanIncomingWaiter = waiterName && !(preferredStaff && isPlaceholderOperatorName(waiterName)) ? waiterName : undefined;
+        const cleanExistingWaiter = t.assignedWaiter && !(preferredStaff && isPlaceholderOperatorName(t.assignedWaiter)) ? t.assignedWaiter : undefined;
+        return {
+          ...t,
+          status: 'seated' as const,
+          currentGuests: guestsCount,
+          assignedWaiter: cleanIncomingWaiter || cleanExistingWaiter || operatorOrUserName,
+          openedAt: t.openedAt || Date.now()
+        };
+      }
+      return t;
     });
+
+    diningTablesRef.current = next;
+    setDiningTables(next);
+    syncLiveTablesToFirestore(next, tableDraftsRef.current).catch(() => null);
+
     try {
       const actor = resolveAuditActor({
         actingStaff,
@@ -6183,7 +6182,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         activeOperator: operator,
         currentUser
       });
-      await logStaffAction({
+      void logStaffAction({
         staffId: actor.staffId,
         staffName: actor.staffName,
         staffRole: actor.staffRole,
@@ -6191,7 +6190,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         targetEntityId: tableId,
         targetEntityName: `Table ${targetTableNumber}`,
         details: `Assigned Table ${targetTableNumber} (${guestsCount} guest${guestsCount === 1 ? '' : 's'}) to ${operatorOrUserName}${formatTerminalContextSuffix(actor, operator)}`
-      });
+      }).catch(() => {});
     } catch {}
   };
 

@@ -2208,12 +2208,13 @@ export const POSView: React.FC = () => {
     }
   };
 
-  const handleConfirmGuestCount = async () => {
+  const handleConfirmGuestCount = () => {
     if (!pendingGuestTable || !canCreateOrder) return;
-    await assignTableGuests(pendingGuestTable.id, guestCountInput, waiterInput);
-    setSelectedTableId(pendingGuestTable.id);
+    const targetTableId = pendingGuestTable.id;
+    setSelectedTableId(targetTableId);
     setIsTakeawayMode(false);
     setPendingGuestTable(null);
+    void assignTableGuests(targetTableId, guestCountInput, waiterInput);
   };
 
   const handleSwitchBackToFloorPlan = () => {
