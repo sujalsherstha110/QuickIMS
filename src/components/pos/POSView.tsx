@@ -978,6 +978,14 @@ export const POSView: React.FC = () => {
     const effectiveUnitPrice = basePrice + addonsTotal;
     const addonsKey = (addons || []).map(a => a.name).sort().join('|');
 
+    if (!isFiringRef.current && !isExecutingManage && isHydratingRef.current) {
+      if (hydratingTimerRef.current) {
+        clearTimeout(hydratingTimerRef.current);
+        hydratingTimerRef.current = null;
+      }
+      isHydratingRef.current = false;
+    }
+
     setCart(prev => {
       const existingIndex = prev.findIndex(item => 
         item.productId === product.id && 
@@ -1076,6 +1084,14 @@ export const POSView: React.FC = () => {
         }
       }
     }
+    if (!isFiringRef.current && !isExecutingManage && isHydratingRef.current) {
+      if (hydratingTimerRef.current) {
+        clearTimeout(hydratingTimerRef.current);
+        hydratingTimerRef.current = null;
+      }
+      isHydratingRef.current = false;
+    }
+
     setCart(prev => {
       const updated = [...prev];
       const item = updated[index];
@@ -1096,6 +1112,13 @@ export const POSView: React.FC = () => {
 
   const removeFromCart = (index: number) => {
     if (!canCreateOrder && !canUpdateOrder) return;
+    if (!isFiringRef.current && !isExecutingManage && isHydratingRef.current) {
+      if (hydratingTimerRef.current) {
+        clearTimeout(hydratingTimerRef.current);
+        hydratingTimerRef.current = null;
+      }
+      isHydratingRef.current = false;
+    }
     setCart(prev => prev.filter((_, i) => i !== index));
   };
 

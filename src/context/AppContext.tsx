@@ -2254,45 +2254,43 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
         if (Array.isArray(data.tables)) {
           const liveList = data.tables.filter((t: any) => !isDummyTable(t));
-          setDiningTables(() => {
-            const updated = liveList.map((t: DiningTable) => {
-              const metrics = calculateTableLiveMetrics(
-                t,
-                kitchenTicketsRef.current,
-                incomingDrafts
-              );
+          const updated = liveList.map((t: DiningTable) => {
+            const metrics = calculateTableLiveMetrics(
+              t,
+              kitchenTicketsRef.current,
+              incomingDrafts
+            );
 
-              if (metrics.status === 'available') {
-                // Grace window for freshly fired orders whose kitchen_tickets doc is still arriving on another terminal
-                if (t.status === 'kot_fired' && t.lastOrderAt && (Date.now() - t.lastOrderAt < 10000)) {
-                  return t;
-                }
-                return {
-                  ...t,
-                  status: 'available' as const,
-                  currentGuests: undefined,
-                  assignedWaiter: undefined,
-                  openedAt: undefined,
-                  lastOrderAt: undefined,
-                  subtotal: 0,
-                  totalWithTax: 0,
-                  activeKOTCount: 0
-                };
+            if (metrics.status === 'available') {
+              // Grace window for freshly fired orders whose kitchen_tickets doc is still arriving on another terminal
+              if (t.status === 'kot_fired' && t.lastOrderAt && (Date.now() - t.lastOrderAt < 10000)) {
+                return t;
               }
-
               return {
                 ...t,
-                status: metrics.status,
-                subtotal: metrics.subtotal,
-                totalWithTax: metrics.totalWithTax,
-                activeKOTCount: metrics.activeKOTCount
+                status: 'available' as const,
+                currentGuests: undefined,
+                assignedWaiter: undefined,
+                openedAt: undefined,
+                lastOrderAt: undefined,
+                subtotal: 0,
+                totalWithTax: 0,
+                activeKOTCount: 0
               };
-            });
-            diningTablesRef.current = updated;
-            localStorage.setItem('quickims_tables', JSON.stringify(updated));
-            localStorage.setItem('restro_tables', JSON.stringify(updated));
-            return updated;
+            }
+
+            return {
+              ...t,
+              status: metrics.status,
+              subtotal: metrics.subtotal,
+              totalWithTax: metrics.totalWithTax,
+              activeKOTCount: metrics.activeKOTCount
+            };
           });
+          diningTablesRef.current = updated;
+          localStorage.setItem('quickims_tables', JSON.stringify(updated));
+          localStorage.setItem('restro_tables', JSON.stringify(updated));
+          setDiningTables(updated);
         }
       } else {
         setTableDrafts({});
@@ -6322,39 +6320,36 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     tableDraftsRef.current = nextDrafts;
     localStorage.setItem('quickims_table_drafts', JSON.stringify(nextDrafts));
 
-    setDiningTables(prev => {
-      const nextTables = prev.map(t => {
-        if (t.id === tableId) {
-          const metrics = calculateTableLiveMetrics(t, kitchenTicketsRef.current, nextDrafts);
-          if (metrics.status === 'available') {
-            return {
-              ...t,
-              status: 'available' as const,
-              currentGuests: undefined,
-              assignedWaiter: undefined,
-              openedAt: undefined,
-              lastOrderAt: undefined,
-              subtotal: 0,
-              totalWithTax: 0,
-              activeKOTCount: 0
-            };
-          }
+    const currentTables = diningTablesRef.current.length > 0 ? diningTablesRef.current : diningTables;
+    const nextTables = currentTables.map(t => {
+      if (t.id === tableId) {
+        const metrics = calculateTableLiveMetrics(t, kitchenTicketsRef.current, nextDrafts);
+        if (metrics.status === 'available') {
           return {
             ...t,
-            status: metrics.status,
-            subtotal: metrics.subtotal,
-            totalWithTax: metrics.totalWithTax,
-            activeKOTCount: metrics.activeKOTCount
+            status: 'available' as const,
+            currentGuests: undefined,
+            assignedWaiter: undefined,
+            openedAt: undefined,
+            lastOrderAt: undefined,
+            subtotal: 0,
+            totalWithTax: 0,
+            activeKOTCount: 0
           };
         }
-        return t;
-      });
-      diningTablesRef.current = nextTables;
-      syncLiveTablesToFirestore(nextTables, nextDrafts);
-      localStorage.setItem('quickims_tables', JSON.stringify(nextTables));
-      localStorage.setItem('restro_tables', JSON.stringify(nextTables));
-      return nextTables;
+        return {
+          ...t,
+          status: metrics.status,
+          subtotal: metrics.subtotal,
+          totalWithTax: metrics.totalWithTax,
+          activeKOTCount: metrics.activeKOTCount
+        };
+      }
+      return t;
     });
+    diningTablesRef.current = nextTables;
+    setDiningTables(nextTables);
+    syncLiveTablesToFirestore(nextTables, nextDrafts).catch(() => null);
   };
 
   const getTableDraft = (tableId: string): TableDraftOrder | undefined => {
@@ -6363,58 +6358,50 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const clearTableDraft = (tableId: string) => {
     if (!tableId) return;
-    
+
+    const currentTables = diningTablesRef.current.length > 0 ? diningTablesRef.current : diningTables;
+    const hadDraft = Boolean(tableDraftsRef.current[tableId]);
+    const targetTable = currentTables.find(t => t.id === tableId);
+    if (!hadDraft && targetTable?.status !== 'draft') {
+      return;
+    }
+
     const nextDrafts: Record<string, TableDraftOrder> = { ...tableDraftsRef.current };
     delete nextDrafts[tableId];
     setTableDrafts(nextDrafts);
     tableDraftsRef.current = nextDrafts;
     localStorage.setItem('quickims_table_drafts', JSON.stringify(nextDrafts));
 
-    setDiningTables(prev => {
-      const nextTables = prev.map(t => {
-        if (t.id === tableId) {
-          const metrics = calculateTableLiveMetrics(t, kitchenTicketsRef.current, nextDrafts);
-          if (metrics.status === 'available') {
-            return {
-              ...t,
-              status: 'available' as const,
-              currentGuests: undefined,
-              assignedWaiter: undefined,
-              openedAt: undefined,
-              lastOrderAt: undefined,
-              subtotal: 0,
-              totalWithTax: 0,
-              activeKOTCount: 0
-            };
-          }
-
+    const nextTables = currentTables.map(t => {
+      if (t.id === tableId) {
+        const metrics = calculateTableLiveMetrics(t, kitchenTicketsRef.current, nextDrafts);
+        if (metrics.status === 'available') {
           return {
             ...t,
-            status: metrics.status,
-            subtotal: metrics.subtotal,
-            totalWithTax: metrics.totalWithTax,
-            activeKOTCount: metrics.activeKOTCount
+            status: 'available' as const,
+            currentGuests: undefined,
+            assignedWaiter: undefined,
+            openedAt: undefined,
+            lastOrderAt: undefined,
+            subtotal: 0,
+            totalWithTax: 0,
+            activeKOTCount: 0
           };
         }
-        return t;
-      });
-      diningTablesRef.current = nextTables;
-      syncLiveTablesToFirestore(nextTables, nextDrafts);
-      localStorage.setItem('quickims_tables', JSON.stringify(nextTables));
-      localStorage.setItem('restro_tables', JSON.stringify(nextTables));
-      return nextTables;
-    });
 
-    // Explicitly delete table key from Firestore document
-    try {
-      if (db) {
-        updateDoc(doc(db, 'restaurants', restaurantId, 'live_state', 'tables'), {
-          [`tableDrafts.${tableId}`]: deleteField()
-        }).catch(() => null);
+        return {
+          ...t,
+          status: metrics.status,
+          subtotal: metrics.subtotal,
+          totalWithTax: metrics.totalWithTax,
+          activeKOTCount: metrics.activeKOTCount
+        };
       }
-    } catch {
-      // offline fallback
-    }
+      return t;
+    });
+    diningTablesRef.current = nextTables;
+    setDiningTables(nextTables);
+    syncLiveTablesToFirestore(nextTables, nextDrafts).catch(() => null);
   };
 
   // Helper to determine if an item is destined for Bar (BOT) or Kitchen (KDS)
