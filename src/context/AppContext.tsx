@@ -6551,7 +6551,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     const latestMasterRecipes = masterRecipesRef.current.length > 0 ? masterRecipesRef.current : masterRecipes;
 
     setProducts(prevProducts => {
-      let updatedProducts = [...prevProducts];
+      let hasProductChanges = false;
+      const updatedProducts = [...prevProducts];
 
       params.items.forEach(item => {
         const menuItem = updatedProducts.find(p => p.id === item.productId);
@@ -6577,6 +6578,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
               if (!isRecipeIngredientSafeForStockDeduction(ded, targetUnit).safe) return;
               const currentStock = rawProd.currentStock;
               const deduction = convertRecipeQtyToStockUnit(ded.quantityRequired, ded.unit, targetUnit);
+              hasProductChanges = true;
               updatedProducts[rawItemIndex] = {
                 ...rawProd,
                 currentStock: Number(Math.max(0, currentStock - deduction).toFixed(4))
@@ -6586,6 +6588,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         } else if (menuItem && menuItem.trackStock) {
           const itemIndex = updatedProducts.findIndex(p => p.id === item.productId);
           if (itemIndex >= 0) {
+            hasProductChanges = true;
             updatedProducts[itemIndex] = {
               ...updatedProducts[itemIndex],
               currentStock: Math.max(0, updatedProducts[itemIndex].currentStock - item.quantity)
@@ -6594,12 +6597,12 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         }
       });
 
-      return updatedProducts;
+      return hasProductChanges ? updatedProducts : prevProducts;
     });
 
     // Automatically deduct raw kitchen ingredients from stockItems collection
     setStockItems(prevStock => {
-      let updatedStock = [...prevStock];
+      const updatedStock = [...prevStock];
       let hasChanges = false;
       params.items.forEach(item => {
         const menuItem = latestProductsSnapshot.find(p => p.id === item.productId);
@@ -6640,8 +6643,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       });
       if (hasChanges) {
         localStorage.setItem('quickims_stock_items', JSON.stringify(updatedStock));
+        return updatedStock;
       }
-      return updatedStock;
+      return prevStock;
     });
 
     // Clear draft order for this table immediately now that it has been sent to kitchen / bar
@@ -6711,7 +6715,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         });
         const ticketNums = newTicketsToAdd.map(t => t.kotNumber).join(' + ');
         const totalItemQty = validItems.reduce((sum, item) => sum + Number(item.quantity || 1), 0);
-        await logStaffAction({
+        void logStaffAction({
           staffId: actor.staffId,
           staffName: actor.staffName,
           staffRole: actor.staffRole,
@@ -6719,7 +6723,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           targetEntityId: ticketNums,
           targetEntityName: params.tableNumber === 'Takeaway' ? 'Takeaway Counter' : `Table ${params.tableNumber}`,
           details: `Fired ${ticketNums} (${totalItemQty} item${totalItemQty === 1 ? '' : 's'}) for ${params.tableNumber === 'Takeaway' ? 'Takeaway' : `Table ${params.tableNumber}`}${formatTerminalContextSuffix(actor, activeOperator)}`
-        });
+        }).catch(() => {});
       } catch (auditErr) {
         console.warn('Order fire audit log note:', auditErr);
       }
@@ -8139,14 +8143,12 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
     const tenant = activeTenantRef.current || restaurantId;
     if (db && tenant && tenant !== 'restro_guest') {
-      try {
-        await setDoc(
-          doc(db, 'restaurants', tenant, 'staff_audit_logs', newLog.id),
-          sanitizeForFirestore({ ...newLog, restaurantId: tenant })
-        );
-      } catch (err) {
+      void setDoc(
+        doc(db, 'restaurants', tenant, 'staff_audit_logs', newLog.id),
+        sanitizeForFirestore({ ...newLog, restaurantId: tenant })
+      ).catch((err) => {
         console.warn('Firestore staff_audit_logs write warning (saved locally):', err);
-      }
+      });
     }
     return newLog;
   };

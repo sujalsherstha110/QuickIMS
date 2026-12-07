@@ -1892,7 +1892,8 @@ export const POSView: React.FC = () => {
       }
     };
 
-    // Reserve ticket numbers & dispatch print immediately once tickets exist (before React state re-renders).
+    // Reserve ticket numbers, clear draft cart, & dispatch print immediately once tickets exist
+    // so Fire stops loading and Settle & Print Bill becomes green right away.
     // Cart is cleared only after ticket creation succeeds so a failure never loses the order!
     let printDispatchedEarly = false;
     try {
@@ -1907,6 +1908,9 @@ export const POSView: React.FC = () => {
         actingStaff: authorizedStaff,
         onTicketsReady: ({ kitchenTicket, barTicket }) => {
           printDispatchedEarly = true;
+          setCart([]);
+          setKitchenSpecialNotes('');
+          setIsFiringOrder(false);
           dispatchTicketsPrint(kitchenTicket || null, barTicket || null);
         }
       });
