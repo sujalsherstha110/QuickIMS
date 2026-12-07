@@ -964,52 +964,36 @@ export const RecipesView: React.FC = () => {
     <div className="space-y-5">
       {/* Top Banner */}
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 bg-white dark:bg-slate-900 p-5 rounded-2xl border border-slate-200 dark:border-slate-800 shadow-xs">
-        <div>
-          <div className="flex items-center gap-2">
-            <h1 className="text-xl font-bold text-slate-900 dark:text-slate-100 flex items-center gap-2.5">
-              <BookOpen className="w-5 h-5 text-blue-600" />
-              <span>Recipes &amp; Ingredient Mapping</span>
-            </h1>
-            <span className="text-3xs px-2.5 py-0.5 rounded-full bg-blue-50 dark:bg-blue-950/60 text-blue-700 dark:text-blue-300 font-semibold border border-blue-200/50">
-              Kitchen Cost Control
-            </span>
-          </div>
-          <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
-            Map bill of materials (BOM) with automatic kg/g &amp; L/ml conversion, target food cost pricing, and pantry auto-deduction.
-          </p>
+        <div className="shrink-0">
+          <h1 className="text-xl font-bold text-slate-900 dark:text-slate-100 flex items-center gap-2.5 whitespace-nowrap">
+            <BookOpen className="w-5 h-5 text-blue-600 shrink-0" />
+            <span>Recipe BOM</span>
+          </h1>
         </div>
 
-        <div className="flex items-center gap-2.5 flex-wrap">
+        <div className="flex items-center gap-2.5 flex-wrap sm:justify-end">
           {menuAvgFoodCostPercent > 0 && (
-            <div className="px-3.5 py-1.5 rounded-xl bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800/60 text-xs">
+            <div className="px-3.5 py-1.5 rounded-xl bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800/60 text-xs whitespace-nowrap">
               <span className="text-amber-700 dark:text-amber-300">Avg Food Cost:</span>{' '}
               <strong className="text-amber-900 dark:text-amber-100">{menuAvgFoodCostPercent}%</strong>
             </div>
           )}
-          <div className="px-3.5 py-1.5 rounded-xl bg-purple-50 dark:bg-purple-950/40 border border-purple-200 dark:border-purple-800/60 text-xs">
-            <span className="text-purple-700 dark:text-purple-300">Prep / Sub-Recipes:</span>{' '}
-            <strong className="text-purple-900 dark:text-purple-100">{masterRecipes.length}</strong>
-          </div>
-          <div className="px-3.5 py-1.5 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-xs">
-            <span className="text-slate-500">Pantry Ingredients:</span>{' '}
-            <strong className="text-slate-900 dark:text-slate-100">{rawIngredients.length} items</strong>
-          </div>
           {canUpdateRecipes && (
             <>
               <button
                 type="button"
                 onClick={() => handleOpenSubRecipeModal()}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-purple-600 hover:bg-purple-700 text-white text-xs font-bold shadow-xs transition-colors cursor-pointer"
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-purple-600 hover:bg-purple-700 text-white text-xs font-bold shadow-xs transition-colors cursor-pointer whitespace-nowrap"
               >
-                <Plus className="w-3.5 h-3.5" />
-                <span>New Prep / Sub-Recipe</span>
+                <Plus className="w-3.5 h-3.5 shrink-0" />
+                <span>New Prep</span>
               </button>
               <button
                 type="button"
                 onClick={() => setShowBulkModal(true)}
-                className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold shadow-xs transition-colors cursor-pointer"
+                className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold shadow-xs transition-colors cursor-pointer whitespace-nowrap"
               >
-                <FileSpreadsheet className="w-3.5 h-3.5" />
+                <FileSpreadsheet className="w-3.5 h-3.5 shrink-0" />
                 <span>Bulk Import / Export</span>
               </button>
             </>

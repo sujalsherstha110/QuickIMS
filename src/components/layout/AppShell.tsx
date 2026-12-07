@@ -247,7 +247,7 @@ export const AppShell: React.FC<LayoutProps> = ({
       groupTitle: 'Kitchen & Stock',
       isCore: false,
       items: [
-        { id: 'recipes', label: 'Recipes & Ingredient', icon: BookOpen, badge: null, tooltip: 'Bill of Materials & Dish Costing' },
+        { id: 'recipes', label: 'Recipe BOM', icon: BookOpen, badge: null, tooltip: 'Bill of Materials & Dish Costing' },
         { id: 'inventory', label: 'Stock', icon: WarehouseIcon, badge: lowStockCount > 0 ? lowStockCount : null, badgeColor: 'rose', tooltip: 'Pantry Stock & Reorder Levels' },
         { id: 'waste', label: 'Food Control', icon: AlertTriangle, badge: null, tooltip: 'Kitchen Spoilage, COGS & Food Cost Variance' },
       ]
