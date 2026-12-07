@@ -2,21 +2,28 @@ import React, { useState, useMemo, useRef, useEffect } from 'react';
 import { 
   ChefHat, Plus, Edit2, Search, ArrowRight, 
   Trash2, Scale, AlertTriangle, CheckCircle2, 
-  X, BookOpen, FileSpreadsheet, Calculator, Copy,
-  ChevronDown, Check, Layers
+  X, BookOpen, Calculator, Copy,
+  ChevronDown, Check, Layers, SlidersHorizontal,
+  RefreshCw, Percent, Download, CheckSquare, Upload
 } from 'lucide-react';
 import { useApp } from '../../context/AppContext';
 import { KitchenMasterRecipe, Product, RecipeIngredient, StockItem } from '../../types';
 import { formatNPR } from '../../utils/nepalFormatters';
 import { BulkDataSyncModal } from '../common/BulkDataSyncModal';
+import { downloadRecipesFile } from '../../utils/bulkDataSync';
 import {
   calculateSuggestedMenuPrice,
   computeRecipeUnitCostFromStock,
   computeStockUnitCostFromRecipeLine,
   getCompatibleRecipeUnits,
   getUnitConversionFactor,
-  normalizeUnitSymbol
+  normalizeUnitSymbol,
+  recalculateBatchRecipeCosts
 } from '../../utils/recipeUnitConversion';
+import {
+  getInitialHierarchyForTenant,
+  sanitizeMenuHierarchyForTenant
+} from '../../utils/menuHierarchyUtils';
 
 type PortionRecipeItem = {
   id: string;
@@ -37,7 +44,8 @@ type IngredientCatalogOption = {
   usedInMenusCount: number;
 };
 
-type RecipeViewTab = 'all' | 'menu' | 'sub_recipes' | 'needs_review';
+type RecipeViewTab = 'all' | 'menu' | 'sub_recipes';
+type MappingStatusFilter = 'all' | 'mapped' | 'unmapped' | 'needs_review';
 
 const normalizeIngredientKey = (name?: string | null): string =>
   String(name || '').trim().toLowerCase().replace(/\s+/g, ' ');
@@ -215,18 +223,45 @@ export const RecipesView: React.FC = () => {
   const {
     products,
     updateProduct,
+    updateProductsBatch,
     stockItems,
     addStockItemsBatch,
     masterRecipes,
     addMasterRecipe,
     updateMasterRecipe,
     deleteMasterRecipe,
+    menuHierarchy,
+    restaurantId,
     canStaffDo
   } = useApp();
   const canUpdateRecipes = canStaffDo('inventoryStock', 'update');
   const [searchTerm, setSearchTerm] = useState('');
   const [categoryFilter, setCategoryFilter] = useState('all');
+  const [departmentFilter, setDepartmentFilter] = useState<string>('all');
+  const [sortBy, setSortBy] = useState<'default' | 'name_asc' | 'name_desc' | 'fc_desc' | 'fc_asc' | 'cost_desc'>('default');
+  const [isFilterOpen, setIsFilterOpen] = useState(false);
+  const filterContainerRef = useRef<HTMLDivElement>(null);
   const [viewTab, setViewTab] = useState<RecipeViewTab>('all');
+  const [mappingStatusFilter, setMappingStatusFilter] = useState<MappingStatusFilter>('all');
+
+  // Bulk Action & Selection Mode State
+  const [isSelectionMode, setIsSelectionMode] = useState(false);
+  const [selectedDishIds, setSelectedDishIds] = useState<Set<string>>(new Set());
+  const [selectedSubRecipeIds, setSelectedSubRecipeIds] = useState<Set<string>>(new Set());
+  const [showTargetFcBar, setShowTargetFcBar] = useState(false);
+  const [bulkTargetFcInput, setBulkTargetFcInput] = useState<string>('32');
+  const [isBulkApplying, setIsBulkApplying] = useState(false);
+  const [bulkFeedback, setBulkFeedback] = useState<{ type: 'success' | 'info' | 'error'; message: string } | null>(null);
+
+  useEffect(() => {
+    const handleClickOutside = (e: MouseEvent) => {
+      if (filterContainerRef.current && !filterContainerRef.current.contains(e.target as Node)) {
+        setIsFilterOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', handleClickOutside);
+    return () => document.removeEventListener('mousedown', handleClickOutside);
+  }, []);
 
   // Edit / Create Modal State (supports both Menu Dishes & Prep / Sub-Recipes)
   const [editingMode, setEditingMode] = useState<'dish' | 'sub_recipe'>('dish');
@@ -267,6 +302,57 @@ export const RecipesView: React.FC = () => {
   const menuItems = useMemo(() => {
     return products.filter(p => p.status !== 'discontinued' && p.itemType !== 'raw_ingredient' && !String(p.category || '').toLowerCase().includes('raw'));
   }, [products]);
+
+  const effectiveHierarchy = useMemo(() => {
+    if (menuHierarchy && Array.isArray(menuHierarchy.departments) && menuHierarchy.departments.length > 0) {
+      const { cleaned } = sanitizeMenuHierarchyForTenant(menuHierarchy, products || [], restaurantId);
+      return cleaned || menuHierarchy;
+    }
+    return getInitialHierarchyForTenant(restaurantId);
+  }, [menuHierarchy, products, restaurantId]);
+
+  const categoryToDepartment = useMemo(() => {
+    const map = new Map<string, string>();
+    const catsObj = effectiveHierarchy?.categories || {};
+    Object.entries(catsObj).forEach(([dept, catList]) => {
+      if (Array.isArray(catList)) {
+        catList.forEach(c => {
+          const key = String(c || '').trim().toLowerCase();
+          if (key && !map.has(key)) map.set(key, dept);
+        });
+      }
+    });
+    return map;
+  }, [effectiveHierarchy]);
+
+  const rootDepartments = useMemo(() => {
+    const list: string[] = [];
+    const seen = new Set<string>();
+    const addDept = (d?: string) => {
+      const clean = String(d || '').trim();
+      if (!clean) return;
+      const key = clean.toLowerCase();
+      if (!seen.has(key)) {
+        seen.add(key);
+        list.push(clean);
+      }
+    };
+    (effectiveHierarchy?.departments || []).forEach(addDept);
+    menuItems.forEach(item => addDept(item.department));
+    return list;
+  }, [effectiveHierarchy, menuItems]);
+
+  const resolveDishDepartment = (item: Product): string => {
+    const rawDept = String(item.department || '').trim();
+    if (rawDept) {
+      const matched = rootDepartments.find(d => d.toLowerCase() === rawDept.toLowerCase());
+      return matched || rawDept;
+    }
+    const catKey = String(item.category || '').trim().toLowerCase();
+    const mapped = categoryToDepartment.get(catKey);
+    if (mapped) return mapped;
+    return item.orderRoutingStation === 'bar' || item.itemType === 'beverage' ? 'Drink' : 'Food';
+  };
 
   const masterRecipesById = useMemo(() => {
     const map = new Map<string, KitchenMasterRecipe>();
@@ -316,53 +402,345 @@ export const RecipesView: React.FC = () => {
     (dish.recipeIngredients || []).forEach(ing => {
       warns.push(...getIngredientRowWarnings(ing));
     });
+    (dish.portionRecipes || []).forEach(pr => {
+      (pr.ingredients || []).forEach(ing => {
+        warns.push(...getIngredientRowWarnings(ing));
+      });
+    });
     return Array.from(new Set(warns));
   };
 
-  const needsReviewCount = useMemo(() => {
-    const subCount = (masterRecipes || []).filter(sr => getSubRecipeWarnings(sr).length > 0).length;
-    const dishCount = menuItems.filter(d => getDishWarnings(d).length > 0).length;
-    return subCount + dishCount;
-  }, [masterRecipes, menuItems, masterRecipesById]);
+  const hasDishMappedIngredients = (dish: Product): boolean =>
+    (dish.recipeIngredients || []).length > 0 ||
+    (dish.portionRecipes || []).some(pr => (pr.ingredients || []).length > 0);
 
-  const filteredSubRecipes = useMemo(() => {
+  const baseSubRecipes = useMemo(() => {
     if (viewTab === 'menu') return [];
     const q = String(searchTerm || '').toLowerCase();
+    const deptFilterLower = departmentFilter.toLowerCase();
     return (masterRecipes || []).filter(sr => {
       const matchSearch =
         String(sr.name || '').toLowerCase().includes(q) ||
         String(sr.category || '').toLowerCase().includes(q) ||
         (sr.ingredients || []).some(i => String(i.ingredientName || '').toLowerCase().includes(q));
       const matchCat = categoryFilter === 'all' || sr.category === categoryFilter;
-      const matchReview = viewTab !== 'needs_review' || getSubRecipeWarnings(sr).length > 0;
-      return matchSearch && matchCat && matchReview;
+      const srCatLower = String(sr.category || '').trim().toLowerCase();
+      const mappedDept = categoryToDepartment.get(srCatLower) || '';
+      const matchDept =
+        departmentFilter === 'all' ||
+        mappedDept.toLowerCase() === deptFilterLower ||
+        srCatLower === deptFilterLower;
+      return matchSearch && matchCat && matchDept;
     });
-  }, [masterRecipes, searchTerm, categoryFilter, viewTab, masterRecipesById]);
+  }, [masterRecipes, searchTerm, categoryFilter, departmentFilter, viewTab, categoryToDepartment]);
 
-  const filteredMenuItems = useMemo(() => {
+  const baseMenuItems = useMemo(() => {
     if (viewTab === 'sub_recipes') return [];
     const q = String(searchTerm || '').toLowerCase();
+    const deptFilterLower = departmentFilter.toLowerCase();
     return menuItems.filter(item => {
       const matchSearch =
         String(item.name || '').toLowerCase().includes(q) ||
         String(item.category || '').toLowerCase().includes(q) ||
         (item.recipeIngredients || []).some(i => String(i.ingredientName || '').toLowerCase().includes(q));
       const matchCat = categoryFilter === 'all' || item.category === categoryFilter;
-      const matchReview = viewTab !== 'needs_review' || getDishWarnings(item).length > 0;
-      return matchSearch && matchCat && matchReview;
+      const itemDept = resolveDishDepartment(item);
+      const matchDept =
+        departmentFilter === 'all' || itemDept.toLowerCase() === deptFilterLower;
+      return matchSearch && matchCat && matchDept;
     });
-  }, [menuItems, searchTerm, categoryFilter, viewTab, masterRecipesById]);
+  }, [menuItems, searchTerm, categoryFilter, departmentFilter, viewTab, rootDepartments, categoryToDepartment]);
+
+  const mappingStatusCounts = useMemo(() => {
+    let mapped = 0;
+    let unmapped = 0;
+    let needsReview = 0;
+
+    baseSubRecipes.forEach(sr => {
+      const hasWarns = getSubRecipeWarnings(sr).length > 0;
+      const hasIngredients = (sr.ingredients || []).length > 0;
+      if (hasWarns) needsReview += 1;
+      if (!hasIngredients) unmapped += 1;
+      else if (!hasWarns) mapped += 1;
+    });
+
+    baseMenuItems.forEach(item => {
+      const hasWarns = getDishWarnings(item).length > 0;
+      const hasIngredients = hasDishMappedIngredients(item);
+      if (hasWarns) needsReview += 1;
+      if (!hasIngredients) unmapped += 1;
+      else if (!hasWarns) mapped += 1;
+    });
+
+    return {
+      all: baseSubRecipes.length + baseMenuItems.length,
+      mapped,
+      unmapped,
+      needsReview
+    };
+  }, [baseSubRecipes, baseMenuItems, masterRecipesById]);
+
+  const filteredSubRecipes = useMemo(() => {
+    const list = baseSubRecipes.filter(sr => {
+      if (mappingStatusFilter === 'all') return true;
+      const hasWarns = getSubRecipeWarnings(sr).length > 0;
+      const hasIngredients = (sr.ingredients || []).length > 0;
+      if (mappingStatusFilter === 'mapped') return hasIngredients && !hasWarns;
+      if (mappingStatusFilter === 'unmapped') return !hasIngredients;
+      return hasWarns;
+    });
+
+    if (sortBy === 'name_asc') {
+      return [...list].sort((a, b) => String(a.name || '').localeCompare(String(b.name || '')));
+    }
+    if (sortBy === 'name_desc') {
+      return [...list].sort((a, b) => String(b.name || '').localeCompare(String(a.name || '')));
+    }
+    if (sortBy === 'cost_desc') {
+      return [...list].sort((a, b) => Number(b.totalCost || 0) - Number(a.totalCost || 0));
+    }
+    return list;
+  }, [baseSubRecipes, mappingStatusFilter, sortBy, masterRecipesById]);
+
+  const filteredMenuItems = useMemo(() => {
+    const list = baseMenuItems.filter(item => {
+      if (mappingStatusFilter === 'all') return true;
+      const hasWarns = getDishWarnings(item).length > 0;
+      const hasIngredients = hasDishMappedIngredients(item);
+      if (mappingStatusFilter === 'mapped') return hasIngredients && !hasWarns;
+      if (mappingStatusFilter === 'unmapped') return !hasIngredients;
+      return hasWarns;
+    });
+
+    const getCost = (d: Product) => (d.recipeIngredients || []).reduce((s, i) => s + Number(i.totalCost || 0), 0);
+    const getFc = (d: Product) => (Number(d.retailPrice || 0) > 0 ? (getCost(d) / Number(d.retailPrice)) * 100 : -1);
+
+    if (sortBy === 'name_asc') {
+      return [...list].sort((a, b) => String(a.name || '').localeCompare(String(b.name || '')));
+    }
+    if (sortBy === 'name_desc') {
+      return [...list].sort((a, b) => String(b.name || '').localeCompare(String(a.name || '')));
+    }
+    if (sortBy === 'fc_desc') {
+      return [...list].sort((a, b) => getFc(b) - getFc(a));
+    }
+    if (sortBy === 'fc_asc') {
+      return [...list].sort((a, b) => {
+        const fa = getFc(a);
+        const fb = getFc(b);
+        if (fa < 0 && fb < 0) return 0;
+        if (fa < 0) return 1;
+        if (fb < 0) return -1;
+        return fa - fb;
+      });
+    }
+    if (sortBy === 'cost_desc') {
+      return [...list].sort((a, b) => getCost(b) - getCost(a));
+    }
+    return list;
+  }, [baseMenuItems, mappingStatusFilter, sortBy, masterRecipesById]);
+
+  const selectedDishesList = useMemo(
+    () => menuItems.filter(d => selectedDishIds.has(d.id)),
+    [menuItems, selectedDishIds]
+  );
+
+  const selectedSubRecipesList = useMemo(
+    () => (masterRecipes || []).filter(s => selectedSubRecipeIds.has(s.id)),
+    [masterRecipes, selectedSubRecipeIds]
+  );
+
+  const selectedCount = selectedDishesList.length + selectedSubRecipesList.length;
+  const visibleCount = filteredSubRecipes.length + filteredMenuItems.length;
+
+  const allVisibleSelected =
+    visibleCount > 0 &&
+    filteredSubRecipes.every(s => selectedSubRecipeIds.has(s.id)) &&
+    filteredMenuItems.every(d => selectedDishIds.has(d.id));
+
+  const toggleDishSelection = (id: string) => {
+    setSelectedDishIds(prev => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
+
+  const toggleSubRecipeSelection = (id: string) => {
+    setSelectedSubRecipeIds(prev => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
+
+  const handleSelectAllVisible = () => {
+    setIsSelectionMode(true);
+    setSelectedSubRecipeIds(prev => {
+      const next = new Set(prev);
+      filteredSubRecipes.forEach(s => next.add(s.id));
+      return next;
+    });
+    setSelectedDishIds(prev => {
+      const next = new Set(prev);
+      filteredMenuItems.forEach(d => next.add(d.id));
+      return next;
+    });
+  };
+
+  const handleClearSelection = () => {
+    setSelectedDishIds(new Set());
+    setSelectedSubRecipeIds(new Set());
+  };
+
+  const handleExitSelectionMode = () => {
+    setIsSelectionMode(false);
+    setShowTargetFcBar(false);
+    handleClearSelection();
+  };
+
+  const handleBulkRecalculateCosts = async () => {
+    if (selectedCount === 0) {
+      setIsSelectionMode(true);
+      setBulkFeedback({
+        type: 'info',
+        message: 'Select recipes below (or click Select All) then click Recalculate Costs.'
+      });
+      return;
+    }
+    setIsBulkApplying(true);
+    try {
+      const { dishUpdates, subRecipeUpdates } = recalculateBatchRecipeCosts({
+        selectedDishes: selectedDishesList,
+        selectedSubRecipes: selectedSubRecipesList,
+        stockItems: stockItems || [],
+        allProducts: products || [],
+        allMasterRecipes: masterRecipes || []
+      });
+
+      for (const sr of subRecipeUpdates) {
+        await updateMasterRecipe(sr.id, sr.updates);
+      }
+      if (dishUpdates.length > 0) {
+        await updateProductsBatch(dishUpdates);
+      }
+
+      const parts: string[] = [];
+      if (dishUpdates.length > 0) parts.push(`${dishUpdates.length} menu dish${dishUpdates.length === 1 ? '' : 'es'}`);
+      if (subRecipeUpdates.length > 0) parts.push(`${subRecipeUpdates.length} prep recipe${subRecipeUpdates.length === 1 ? '' : 's'}`);
+      setBulkFeedback({
+        type: 'success',
+        message: `Recalculated costs from latest pantry prices for ${parts.join(' and ')}.`
+      });
+    } catch {
+      setBulkFeedback({
+        type: 'error',
+        message: 'Could not recalculate recipe costs. Please try again.'
+      });
+    } finally {
+      setIsBulkApplying(false);
+    }
+  };
+
+  const handleBulkApplyTargetFc = async () => {
+    if (selectedCount === 0) {
+      setIsSelectionMode(true);
+      setShowTargetFcBar(true);
+      setBulkFeedback({
+        type: 'info',
+        message: 'Select recipes below and enter a Target Food Cost % to apply.'
+      });
+      return;
+    }
+    const parsedPct = parseFloat(bulkTargetFcInput);
+    if (!Number.isFinite(parsedPct) || parsedPct < 1 || parsedPct > 95) {
+      setBulkFeedback({
+        type: 'error',
+        message: 'Enter a valid Target Food Cost % between 1 and 95.'
+      });
+      return;
+    }
+    const cleanPct = Math.round(parsedPct * 10) / 10;
+    setIsBulkApplying(true);
+    try {
+      if (selectedDishesList.length > 0) {
+        await updateProductsBatch(
+          selectedDishesList.map(d => ({
+            id: d.id,
+            updates: { targetFoodCostPercent: cleanPct }
+          }))
+        );
+      }
+      for (const sr of selectedSubRecipesList) {
+        await updateMasterRecipe(sr.id, { targetFoodCostPercent: cleanPct });
+      }
+      setShowTargetFcBar(false);
+      setBulkFeedback({
+        type: 'success',
+        message: `Set Target Food Cost % to ${cleanPct}% on ${selectedCount} selected recipe${selectedCount === 1 ? '' : 's'}.`
+      });
+    } catch {
+      setBulkFeedback({
+        type: 'error',
+        message: 'Could not update Target Food Cost %. Please try again.'
+      });
+    } finally {
+      setIsBulkApplying(false);
+    }
+  };
+
+  const handleBulkExportSelected = () => {
+    if (selectedCount === 0) {
+      setIsSelectionMode(true);
+      setBulkFeedback({
+        type: 'info',
+        message: 'Select the recipes you want to export, then click Export Selected.'
+      });
+      return;
+    }
+    const ok = downloadRecipesFile(
+      selectedDishesList,
+      stockItems || [],
+      'xlsx',
+      selectedSubRecipesList
+    );
+    if (ok) {
+      setBulkFeedback({
+        type: 'success',
+        message: `Exported ${selectedCount} selected recipe${selectedCount === 1 ? '' : 's'} to Excel.`
+      });
+    } else {
+      setBulkFeedback({
+        type: 'error',
+        message: 'No exportable recipe data found for the current selection.'
+      });
+    }
+  };
 
   const categories = useMemo(() => {
     const set = new Set<string>();
+    const deptFilterLower = departmentFilter.toLowerCase();
     menuItems.forEach(m => {
-      if (m.category) set.add(m.category);
+      if (!m.category) return;
+      if (departmentFilter === 'all' || resolveDishDepartment(m).toLowerCase() === deptFilterLower) {
+        set.add(m.category);
+      }
     });
     (masterRecipes || []).forEach(sr => {
-      if (sr.category) set.add(sr.category);
+      if (!sr.category) return;
+      if (departmentFilter === 'all') {
+        set.add(sr.category);
+      } else {
+        const mappedDept = categoryToDepartment.get(String(sr.category || '').trim().toLowerCase()) || '';
+        if (mappedDept.toLowerCase() === deptFilterLower) {
+          set.add(sr.category);
+        }
+      }
     });
     return Array.from(set);
-  }, [menuItems, masterRecipes]);
+  }, [menuItems, masterRecipes, departmentFilter, rootDepartments, categoryToDepartment]);
 
   // Overall menu average food cost % across mapped dishes
   const menuAvgFoodCostPercent = useMemo(() => {
@@ -993,8 +1371,8 @@ export const RecipesView: React.FC = () => {
                 onClick={() => setShowBulkModal(true)}
                 className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold shadow-xs transition-colors cursor-pointer whitespace-nowrap"
               >
-                <FileSpreadsheet className="w-3.5 h-3.5 shrink-0" />
-                <span>Bulk Import / Export</span>
+                <Upload className="w-3.5 h-3.5 shrink-0" />
+                <span>Bulk Import</span>
               </button>
             </>
           )}
@@ -1026,60 +1404,341 @@ export const RecipesView: React.FC = () => {
                 <option key={cat} value={cat}>{cat}</option>
               ))}
             </select>
+
+            <div ref={filterContainerRef} className="relative">
+              <button
+                type="button"
+                onClick={() => setIsFilterOpen(prev => !prev)}
+                className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border font-medium cursor-pointer transition-colors whitespace-nowrap ${
+                  departmentFilter !== 'all' || sortBy !== 'default'
+                    ? 'border-blue-300 dark:border-blue-700 bg-blue-50 dark:bg-blue-950/50 text-blue-700 dark:text-blue-300'
+                    : 'border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-700'
+                }`}
+              >
+                <SlidersHorizontal className="w-3.5 h-3.5 shrink-0" />
+                <span>Filter</span>
+                {(departmentFilter !== 'all' || sortBy !== 'default') && (
+                  <span className="px-1.5 py-0.2 rounded-full bg-blue-600 text-white text-3xs font-bold">
+                    {(departmentFilter !== 'all' ? 1 : 0) + (sortBy !== 'default' ? 1 : 0)}
+                  </span>
+                )}
+                <ChevronDown className={`w-3.5 h-3.5 transition-transform ${isFilterOpen ? 'rotate-180' : ''}`} />
+              </button>
+
+              {isFilterOpen && (
+                <div className="absolute right-0 top-full mt-1.5 w-64 z-40 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl shadow-lg p-3 space-y-3">
+                  <div className="flex items-center justify-between">
+                    <span className="text-3xs font-bold uppercase tracking-wider text-slate-500">
+                      Filter &amp; Sort
+                    </span>
+                    {(departmentFilter !== 'all' || sortBy !== 'default') && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setDepartmentFilter('all');
+                          setSortBy('default');
+                        }}
+                        className="text-3xs font-semibold text-blue-600 dark:text-blue-400 hover:underline cursor-pointer"
+                      >
+                        Reset
+                      </button>
+                    )}
+                  </div>
+
+                  <div className="space-y-1">
+                    <label className="block text-3xs font-semibold text-slate-600 dark:text-slate-300">
+                      Root Department
+                    </label>
+                    <select
+                      value={departmentFilter}
+                      onChange={(e) => {
+                        setDepartmentFilter(e.target.value);
+                        setCategoryFilter('all');
+                      }}
+                      className="w-full px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-700 dark:text-slate-200 text-xs font-medium"
+                    >
+                      <option value="all">All Departments</option>
+                      {rootDepartments.map(dept => (
+                        <option key={dept} value={dept}>{dept}</option>
+                      ))}
+                    </select>
+                  </div>
+
+                  <div className="space-y-1">
+                    <label className="block text-3xs font-semibold text-slate-600 dark:text-slate-300">
+                      Sort Order
+                    </label>
+                    <select
+                      value={sortBy}
+                      onChange={(e) => setSortBy(e.target.value as any)}
+                      className="w-full px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-700 dark:text-slate-200 text-xs font-medium"
+                    >
+                      <option value="default">Default Order</option>
+                      <option value="name_asc">Name (A → Z)</option>
+                      <option value="name_desc">Name (Z → A)</option>
+                      <option value="fc_desc">Food Cost % (High → Low)</option>
+                      <option value="fc_asc">Food Cost % (Low → High)</option>
+                      <option value="cost_desc">Recipe Cost (High → Low)</option>
+                    </select>
+                  </div>
+                </div>
+              )}
+            </div>
+
+            {canUpdateRecipes && (
+              <label
+                className={`inline-flex items-center gap-2 px-3 py-1.5 rounded-lg border font-medium cursor-pointer transition-colors whitespace-nowrap select-none ${
+                  isSelectionMode
+                    ? 'border-blue-300 dark:border-blue-700 bg-blue-50 dark:bg-blue-950/50 text-blue-700 dark:text-blue-300'
+                    : 'border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-700'
+                }`}
+              >
+                <input
+                  type="checkbox"
+                  checked={isSelectionMode}
+                  onChange={(e) => {
+                    if (e.target.checked) {
+                      setIsSelectionMode(true);
+                    } else {
+                      handleExitSelectionMode();
+                    }
+                  }}
+                  className="w-3.5 h-3.5 rounded border-slate-300 text-blue-600 focus:ring-blue-500 cursor-pointer shrink-0"
+                />
+                <span>Bulk Action</span>
+                {selectedCount > 0 && (
+                  <span className="px-1.5 py-0.2 rounded-full bg-blue-600 text-white text-3xs font-bold">
+                    {selectedCount}
+                  </span>
+                )}
+              </label>
+            )}
           </div>
         </div>
 
-        <div className="flex items-center gap-1.5 flex-wrap">
-          <button
-            type="button"
-            onClick={() => setViewTab('all')}
-            className={`px-3 py-1 rounded-lg text-xs font-bold cursor-pointer ${
-              viewTab === 'all'
-                ? 'bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900'
-                : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
-            }`}
-          >
-            All ({menuItems.length + masterRecipes.length})
-          </button>
-          <button
-            type="button"
-            onClick={() => setViewTab('menu')}
-            className={`px-3 py-1 rounded-lg text-xs font-bold cursor-pointer ${
-              viewTab === 'menu'
-                ? 'bg-blue-600 text-white'
-                : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
-            }`}
-          >
-            Menu Dishes ({menuItems.length})
-          </button>
-          <button
-            type="button"
-            onClick={() => setViewTab('sub_recipes')}
-            className={`px-3 py-1 rounded-lg text-xs font-bold cursor-pointer flex items-center gap-1 ${
-              viewTab === 'sub_recipes'
-                ? 'bg-purple-600 text-white'
-                : 'bg-purple-50 dark:bg-purple-950/40 text-purple-700 dark:text-purple-300 border border-purple-200/70 dark:border-purple-800'
-            }`}
-          >
-            <Layers className="w-3 h-3" />
-            <span>Prep &amp; Sub-Recipes ({masterRecipes.length})</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => setViewTab('needs_review')}
-            className={`px-3 py-1 rounded-lg text-xs font-bold cursor-pointer flex items-center gap-1 ${
-              viewTab === 'needs_review'
-                ? 'bg-amber-600 text-white'
-                : needsReviewCount > 0
-                ? 'bg-amber-50 dark:bg-amber-950/40 text-amber-800 dark:text-amber-300 border border-amber-200 dark:border-amber-800'
-                : 'bg-slate-100 dark:bg-slate-800 text-slate-500'
-            }`}
-          >
-            <AlertTriangle className="w-3 h-3" />
-            <span>Needs Review ({needsReviewCount})</span>
-          </button>
+        <div className="flex flex-wrap items-center justify-between gap-2.5">
+          <div className="flex items-center gap-1.5 flex-wrap">
+            <button
+              type="button"
+              onClick={() => setViewTab('all')}
+              className={`px-3 py-1 rounded-lg text-xs font-bold cursor-pointer ${
+                viewTab === 'all'
+                  ? 'bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900'
+                  : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
+              }`}
+            >
+              All ({menuItems.length + masterRecipes.length})
+            </button>
+            <button
+              type="button"
+              onClick={() => setViewTab('menu')}
+              className={`px-3 py-1 rounded-lg text-xs font-bold cursor-pointer ${
+                viewTab === 'menu'
+                  ? 'bg-blue-600 text-white'
+                  : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
+              }`}
+            >
+              Menu Dishes ({menuItems.length})
+            </button>
+            <button
+              type="button"
+              onClick={() => setViewTab('sub_recipes')}
+              className={`px-3 py-1 rounded-lg text-xs font-bold cursor-pointer flex items-center gap-1 ${
+                viewTab === 'sub_recipes'
+                  ? 'bg-purple-600 text-white'
+                  : 'bg-purple-50 dark:bg-purple-950/40 text-purple-700 dark:text-purple-300 border border-purple-200/70 dark:border-purple-800'
+              }`}
+            >
+              <Layers className="w-3 h-3" />
+              <span>Prep &amp; Sub-Recipes ({masterRecipes.length})</span>
+            </button>
+          </div>
+
+          <div className="flex items-center gap-1.5 flex-wrap">
+            <span className="text-3xs font-bold uppercase tracking-wider text-slate-400 mr-0.5">
+              Mapping Status:
+            </span>
+            <button
+              type="button"
+              onClick={() => setMappingStatusFilter('all')}
+              className={`px-2.5 py-1 rounded-lg text-xs font-bold cursor-pointer ${
+                mappingStatusFilter === 'all'
+                  ? 'bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900'
+                  : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
+              }`}
+            >
+              All ({mappingStatusCounts.all})
+            </button>
+            <button
+              type="button"
+              onClick={() => setMappingStatusFilter('mapped')}
+              className={`px-2.5 py-1 rounded-lg text-xs font-bold cursor-pointer flex items-center gap-1 ${
+                mappingStatusFilter === 'mapped'
+                  ? 'bg-emerald-600 text-white'
+                  : 'bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300 border border-emerald-200/70 dark:border-emerald-800'
+              }`}
+            >
+              <CheckCircle2 className="w-3 h-3" />
+              <span>Mapped ({mappingStatusCounts.mapped})</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setMappingStatusFilter('unmapped')}
+              className={`px-2.5 py-1 rounded-lg text-xs font-bold cursor-pointer ${
+                mappingStatusFilter === 'unmapped'
+                  ? 'bg-slate-700 text-white'
+                  : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
+              }`}
+            >
+              Unmapped ({mappingStatusCounts.unmapped})
+            </button>
+            <button
+              type="button"
+              onClick={() => setMappingStatusFilter('needs_review')}
+              className={`px-2.5 py-1 rounded-lg text-xs font-bold cursor-pointer flex items-center gap-1 ${
+                mappingStatusFilter === 'needs_review'
+                  ? 'bg-amber-600 text-white'
+                  : mappingStatusCounts.needsReview > 0
+                  ? 'bg-amber-50 dark:bg-amber-950/40 text-amber-800 dark:text-amber-300 border border-amber-200 dark:border-amber-800'
+                  : 'bg-slate-100 dark:bg-slate-800 text-slate-500'
+              }`}
+            >
+              <AlertTriangle className="w-3 h-3" />
+              <span>Needs Review ({mappingStatusCounts.needsReview})</span>
+            </button>
+          </div>
         </div>
       </div>
+
+      {/* Bulk Action Selection Bar */}
+      {isSelectionMode && canUpdateRecipes && (
+        <div className="bg-blue-50/80 dark:bg-blue-950/35 border border-blue-200 dark:border-blue-800/80 rounded-xl px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2.5">
+          <div className="flex items-center gap-2 flex-wrap text-xs">
+            <span className="px-2.5 py-1 rounded-lg bg-blue-600 text-white font-bold">
+              {selectedCount} Selected
+            </span>
+            <button
+              type="button"
+              onClick={allVisibleSelected ? handleClearSelection : handleSelectAllVisible}
+              disabled={visibleCount === 0}
+              className="px-2.5 py-1 rounded-lg bg-white dark:bg-slate-900 border border-blue-200 dark:border-blue-800 text-blue-700 dark:text-blue-300 font-semibold hover:bg-blue-50 cursor-pointer disabled:opacity-40"
+            >
+              {allVisibleSelected ? 'Deselect Visible' : `Select All Visible (${visibleCount})`}
+            </button>
+            {selectedCount > 0 && (
+              <button
+                type="button"
+                onClick={handleClearSelection}
+                className="px-2 py-1 text-xs font-semibold text-slate-500 hover:text-slate-700 dark:text-slate-400 cursor-pointer"
+              >
+                Clear
+              </button>
+            )}
+          </div>
+
+          <div className="flex items-center gap-2 flex-wrap text-xs">
+            <button
+              type="button"
+              onClick={handleBulkRecalculateCosts}
+              disabled={selectedCount === 0 || isBulkApplying}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-slate-800 dark:text-slate-100 font-semibold hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-40 cursor-pointer"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 text-blue-600 ${isBulkApplying ? 'animate-spin' : ''}`} />
+              <span>Recalculate Costs</span>
+            </button>
+
+            {showTargetFcBar ? (
+              <div className="inline-flex items-center gap-1.5 px-2 py-1 rounded-lg bg-white dark:bg-slate-900 border border-emerald-300 dark:border-emerald-700">
+                <span className="text-3xs font-bold text-slate-500 uppercase">Target FC %</span>
+                <input
+                  type="number"
+                  min={1}
+                  max={95}
+                  value={bulkTargetFcInput}
+                  onChange={(e) => setBulkTargetFcInput(e.target.value)}
+                  className="w-14 px-1.5 py-0.5 text-xs font-mono font-bold text-right rounded border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800"
+                />
+                <button
+                  type="button"
+                  onClick={handleBulkApplyTargetFc}
+                  disabled={selectedCount === 0 || isBulkApplying}
+                  className="px-2 py-0.5 rounded bg-emerald-600 hover:bg-emerald-700 text-white text-3xs font-bold disabled:opacity-40 cursor-pointer"
+                >
+                  Apply
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setShowTargetFcBar(false)}
+                  className="p-0.5 text-slate-400 hover:text-slate-600 cursor-pointer"
+                  title="Close Target FC input"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            ) : (
+              <button
+                type="button"
+                onClick={() => setShowTargetFcBar(true)}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-slate-800 dark:text-slate-100 font-semibold hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer"
+              >
+                <Percent className="w-3.5 h-3.5 text-emerald-600" />
+                <span>Set Target FC %</span>
+              </button>
+            )}
+
+            <button
+              type="button"
+              onClick={handleBulkExportSelected}
+              disabled={selectedCount === 0}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-slate-800 dark:text-slate-100 font-semibold hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-40 cursor-pointer"
+            >
+              <Download className="w-3.5 h-3.5 text-indigo-600" />
+              <span>Bulk Export</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={handleExitSelectionMode}
+              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-slate-600 dark:text-slate-300 hover:bg-white/80 dark:hover:bg-slate-800 font-semibold cursor-pointer"
+            >
+              <X className="w-3.5 h-3.5" />
+              <span>Done</span>
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Bulk Feedback Banner */}
+      {bulkFeedback && (
+        <div
+          className={`px-3.5 py-2.5 rounded-xl border text-xs font-medium flex items-center justify-between gap-2 ${
+            bulkFeedback.type === 'success'
+              ? 'bg-emerald-50 dark:bg-emerald-950/40 border-emerald-200 dark:border-emerald-800 text-emerald-800 dark:text-emerald-200'
+              : bulkFeedback.type === 'error'
+              ? 'bg-rose-50 dark:bg-rose-950/40 border-rose-200 dark:border-rose-800 text-rose-800 dark:text-rose-200'
+              : 'bg-blue-50 dark:bg-blue-950/40 border-blue-200 dark:border-blue-800 text-blue-800 dark:text-blue-200'
+          }`}
+        >
+          <span className="flex items-center gap-2">
+            {bulkFeedback.type === 'success' ? (
+              <CheckCircle2 className="w-4 h-4 shrink-0 text-emerald-600" />
+            ) : bulkFeedback.type === 'error' ? (
+              <AlertTriangle className="w-4 h-4 shrink-0 text-rose-600" />
+            ) : (
+              <CheckSquare className="w-4 h-4 shrink-0 text-blue-600" />
+            )}
+            <span>{bulkFeedback.message}</span>
+          </span>
+          <button
+            type="button"
+            onClick={() => setBulkFeedback(null)}
+            className="p-0.5 opacity-70 hover:opacity-100 cursor-pointer"
+            aria-label="Dismiss message"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
 
       {/* Empty Search Notice */}
       {filteredSubRecipes.length === 0 && filteredMenuItems.length === 0 && (
@@ -1097,37 +1756,58 @@ export const RecipesView: React.FC = () => {
           const yieldQty = Number(sub.yieldQuantity || 1);
           const yieldUnit = normalizeUnitSymbol(sub.yieldUnit) || sub.yieldUnit || 'batch';
           const costPerUnit = yieldQty > 0 ? Number(sub.totalCost || 0) / yieldQty : Number(sub.totalCost || 0);
+          const isSelected = selectedSubRecipeIds.has(sub.id);
 
           return (
             <div
               key={sub.id}
-              className="bg-white dark:bg-slate-900 border border-purple-200 dark:border-purple-800/70 rounded-2xl p-4.5 shadow-2xs hover:shadow-xs transition-all flex flex-col justify-between"
+              onClick={isSelectionMode ? () => toggleSubRecipeSelection(sub.id) : undefined}
+              className={`bg-white dark:bg-slate-900 rounded-2xl p-4.5 shadow-2xs hover:shadow-xs transition-all flex flex-col justify-between border ${
+                isSelected
+                  ? 'border-blue-500 ring-2 ring-blue-500/25 dark:border-blue-400'
+                  : 'border-purple-200 dark:border-purple-800/70'
+              } ${isSelectionMode ? 'cursor-pointer' : ''}`}
             >
               <div>
                 <div className="flex items-start justify-between gap-3">
-                  <div>
-                    <div className="flex items-center gap-1.5 flex-wrap">
-                      <h3 className="text-sm font-bold text-slate-900 dark:text-slate-100">
-                        {sub.name}
-                      </h3>
-                      <span className="text-3xs px-1.5 py-0.5 rounded bg-purple-100 dark:bg-purple-950 text-purple-700 dark:text-purple-300 font-bold">
-                        Prep / Sub-Recipe
-                      </span>
-                      <span className="text-3xs px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 font-semibold">
-                        Not on POS
-                      </span>
+                  <div className="flex items-start gap-2.5 min-w-0">
+                    {isSelectionMode && (
+                      <input
+                        type="checkbox"
+                        checked={isSelected}
+                        onChange={() => toggleSubRecipeSelection(sub.id)}
+                        onClick={(e) => e.stopPropagation()}
+                        className="mt-0.5 w-4 h-4 rounded border-slate-300 text-blue-600 focus:ring-blue-500 cursor-pointer shrink-0"
+                        aria-label={`Select ${sub.name}`}
+                      />
+                    )}
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-1.5 flex-wrap">
+                        <h3 className="text-sm font-bold text-slate-900 dark:text-slate-100">
+                          {sub.name}
+                        </h3>
+                        <span className="text-3xs px-1.5 py-0.5 rounded bg-purple-100 dark:bg-purple-950 text-purple-700 dark:text-purple-300 font-bold">
+                          Prep / Sub-Recipe
+                        </span>
+                        <span className="text-3xs px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 font-semibold">
+                          Not on POS
+                        </span>
+                      </div>
+                      <p className="text-3xs text-slate-500 mt-0.5">
+                        {sub.category || 'Prep & Sub-Recipes'}
+                        {sub.sourceSheet ? ` • Sheet: ${sub.sourceSheet}` : ''}
+                      </p>
                     </div>
-                    <p className="text-3xs text-slate-500 mt-0.5">
-                      {sub.category || 'Prep & Sub-Recipes'}
-                      {sub.sourceSheet ? ` • Sheet: ${sub.sourceSheet}` : ''}
-                    </p>
                   </div>
 
                   {canUpdateRecipes && (
                     <button
                       type="button"
-                      onClick={() => handleOpenSubRecipeModal(sub)}
-                      className="p-1.5 rounded-lg border border-purple-200 dark:border-purple-800 hover:bg-purple-50 hover:text-purple-700 dark:hover:bg-purple-950/60 text-purple-600 cursor-pointer"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        handleOpenSubRecipeModal(sub);
+                      }}
+                      className="p-1.5 rounded-lg border border-purple-200 dark:border-purple-800 hover:bg-purple-50 hover:text-purple-700 dark:hover:bg-purple-950/60 text-purple-600 cursor-pointer shrink-0"
                       title="Edit Prep / Sub-Recipe"
                     >
                       <Edit2 className="w-3.5 h-3.5" />
@@ -1227,7 +1907,10 @@ export const RecipesView: React.FC = () => {
                 {canUpdateRecipes ? (
                   <button
                     type="button"
-                    onClick={() => handleOpenSubRecipeModal(sub)}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      handleOpenSubRecipeModal(sub);
+                    }}
                     className="text-xs font-semibold text-purple-600 dark:text-purple-400 hover:underline flex items-center gap-1 cursor-pointer"
                   >
                     <span>Configure Prep Recipe</span>
@@ -1249,45 +1932,66 @@ export const RecipesView: React.FC = () => {
           const foodCostPercent = dish.retailPrice > 0 ? Math.round((foodCostNpr / dish.retailPrice) * 100) : 0;
           const threshold = dish.targetFoodCostPercent || 35;
           const isHighCost = foodCostPercent > threshold;
+          const isSelected = selectedDishIds.has(dish.id);
 
           return (
             <div
               key={dish.id}
-              className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-4.5 shadow-2xs hover:shadow-xs transition-all flex flex-col justify-between"
+              onClick={isSelectionMode ? () => toggleDishSelection(dish.id) : undefined}
+              className={`bg-white dark:bg-slate-900 rounded-2xl p-4.5 shadow-2xs hover:shadow-xs transition-all flex flex-col justify-between border ${
+                isSelected
+                  ? 'border-blue-500 ring-2 ring-blue-500/25 dark:border-blue-400'
+                  : 'border-slate-200 dark:border-slate-800'
+              } ${isSelectionMode ? 'cursor-pointer' : ''}`}
             >
               <div>
                 {/* Header */}
                 <div className="flex items-start justify-between gap-3">
-                  <div>
-                    <div className="flex items-center gap-1.5 flex-wrap">
-                      <h3 className="text-sm font-bold text-slate-900 dark:text-slate-100">
-                        {dish.name}
-                      </h3>
-                      {dish.portionRecipes && dish.portionRecipes.length > 0 && (
-                        <span className="text-3xs px-1.5 py-0.5 rounded bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 font-bold">
-                          +{dish.portionRecipes.length} Portion{dish.portionRecipes.length > 1 ? 's' : ''}
-                        </span>
-                      )}
-                      {dish.retailPrice <= 0 && (
-                        <span className="text-3xs px-1.5 py-0.5 rounded bg-amber-100 dark:bg-amber-950 text-amber-800 dark:text-amber-300 font-bold">
-                          Draft Rs. 0
-                        </span>
-                      )}
+                  <div className="flex items-start gap-2.5 min-w-0">
+                    {isSelectionMode && (
+                      <input
+                        type="checkbox"
+                        checked={isSelected}
+                        onChange={() => toggleDishSelection(dish.id)}
+                        onClick={(e) => e.stopPropagation()}
+                        className="mt-0.5 w-4 h-4 rounded border-slate-300 text-blue-600 focus:ring-blue-500 cursor-pointer shrink-0"
+                        aria-label={`Select ${dish.name}`}
+                      />
+                    )}
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-1.5 flex-wrap">
+                        <h3 className="text-sm font-bold text-slate-900 dark:text-slate-100">
+                          {dish.name}
+                        </h3>
+                        {dish.portionRecipes && dish.portionRecipes.length > 0 && (
+                          <span className="text-3xs px-1.5 py-0.5 rounded bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 font-bold">
+                            +{dish.portionRecipes.length} Portion{dish.portionRecipes.length > 1 ? 's' : ''}
+                          </span>
+                        )}
+                        {dish.retailPrice <= 0 && (
+                          <span className="text-3xs px-1.5 py-0.5 rounded bg-amber-100 dark:bg-amber-950 text-amber-800 dark:text-amber-300 font-bold">
+                            Draft Rs. 0
+                          </span>
+                        )}
+                      </div>
+                      <p className="text-3xs text-slate-500 mt-0.5 flex items-center gap-1.5 flex-wrap">
+                        <span>{dish.category} • Selling:</span>
+                        <span className="font-bold text-slate-800 dark:text-slate-200">{formatNPR(dish.retailPrice)}</span>
+                        {dish.previousPrice !== undefined && dish.previousPrice > 0 && dish.previousPrice !== dish.retailPrice && (
+                          <span className="line-through text-slate-400">{formatNPR(dish.previousPrice)}</span>
+                        )}
+                      </p>
                     </div>
-                    <p className="text-3xs text-slate-500 mt-0.5 flex items-center gap-1.5 flex-wrap">
-                      <span>{dish.category} • Selling:</span>
-                      <span className="font-bold text-slate-800 dark:text-slate-200">{formatNPR(dish.retailPrice)}</span>
-                      {dish.previousPrice !== undefined && dish.previousPrice > 0 && dish.previousPrice !== dish.retailPrice && (
-                        <span className="line-through text-slate-400">{formatNPR(dish.previousPrice)}</span>
-                      )}
-                    </p>
                   </div>
 
                   {canUpdateRecipes && (
                     <button
                       type="button"
-                      onClick={() => handleOpenEditRecipe(dish)}
-                      className="p-1.5 rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-blue-50 hover:text-blue-600 dark:hover:bg-slate-800 text-slate-500 cursor-pointer"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        handleOpenEditRecipe(dish);
+                      }}
+                      className="p-1.5 rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-blue-50 hover:text-blue-600 dark:hover:bg-slate-800 text-slate-500 cursor-pointer shrink-0"
                       title="Edit Recipe BOM"
                     >
                       <Edit2 className="w-3.5 h-3.5" />
@@ -1393,7 +2097,10 @@ export const RecipesView: React.FC = () => {
                 {canUpdateRecipes ? (
                   <button
                     type="button"
-                    onClick={() => handleOpenEditRecipe(dish)}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      handleOpenEditRecipe(dish);
+                    }}
                     className="text-xs font-semibold text-blue-600 dark:text-blue-400 hover:underline flex items-center gap-1 cursor-pointer"
                   >
                     <span>Configure Recipe</span>
@@ -1890,11 +2597,12 @@ export const RecipesView: React.FC = () => {
         </div>
       )}
 
-      {/* Bulk Recipes, Ingredients & Menu Sync Modal */}
+      {/* Bulk Recipe & Catalog Import Modal */}
       <BulkDataSyncModal
         isOpen={showBulkModal}
         onClose={() => setShowBulkModal(false)}
         initialFocus="recipes"
+        mode="import_only"
       />
     </div>
   );

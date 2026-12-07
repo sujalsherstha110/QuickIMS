@@ -1,4 +1,4 @@
-import type { KitchenMasterRecipe, RecipeIngredient } from '../types';
+import type { KitchenMasterRecipe, Product, RecipeIngredient, StockItem } from '../types';
 
 /**
  * Shared unit normalization, purchase-to-recipe unit conversion, and menu pricing helpers.
@@ -295,4 +295,239 @@ export const calculateSuggestedMenuPrice = (params: {
     totalWithVat: Number(totalWithVat.toFixed(2)),
     roundedPrice
   };
+};
+
+export interface CostLookupStock {
+  id: string;
+  name: string;
+  unit: string;
+  costPrice: number;
+  currentStock: number;
+}
+
+const buildCostLookupMaps = (
+  stockItems: StockItem[],
+  rawProductStocks: Product[] = [],
+  masterRecipes: KitchenMasterRecipe[] = []
+) => {
+  const stockById = new Map<string, CostLookupStock>();
+  const stockByName = new Map<string, CostLookupStock>();
+  const subById = new Map<string, KitchenMasterRecipe>();
+  const subByName = new Map<string, KitchenMasterRecipe>();
+
+  const registerStock = (s: CostLookupStock) => {
+    if (!s || !s.id) return;
+    stockById.set(s.id, s);
+    const k = normRecipeLookupKey(s.name);
+    if (k && !stockByName.has(k)) stockByName.set(k, s);
+  };
+
+  if (stockItems && stockItems.length > 0) {
+    stockItems.forEach(s =>
+      registerStock({
+        id: s.id,
+        name: s.name,
+        unit: normalizeUnitSymbol(s.unit) || s.unit || 'unit',
+        costPrice: Number(s.costPrice || 0),
+        currentStock: Number(s.currentStock || 0)
+      })
+    );
+  } else {
+    rawProductStocks.forEach(p =>
+      registerStock({
+        id: p.id,
+        name: p.name,
+        unit: normalizeUnitSymbol(p.unit || p.baseUnitSymbol) || 'unit',
+        costPrice: Number(p.costPrice || 0),
+        currentStock: Number(p.currentStock || 0)
+      })
+    );
+  }
+
+  (masterRecipes || []).forEach(r => {
+    if (!r || !r.id) return;
+    subById.set(r.id, r);
+    const k = normRecipeLookupKey(r.name);
+    if (k && !subByName.has(k)) subByName.set(k, r);
+  });
+
+  return { stockById, stockByName, subById, subByName };
+};
+
+export const recalculateRecipeIngredientsCost = (
+  ingredients: RecipeIngredient[],
+  lookups: {
+    stockById: Map<string, CostLookupStock>;
+    stockByName: Map<string, CostLookupStock>;
+    subById: Map<string, KitchenMasterRecipe>;
+    subByName: Map<string, KitchenMasterRecipe>;
+  }
+): RecipeIngredient[] => {
+  return (ingredients || []).map(ing => {
+    const qty = Number(ing.quantityRequired || 0);
+    const unitNorm = normalizeUnitSymbol(ing.unit);
+
+    // Never auto-guess missing UOMs
+    if (ing.uomMissing || !unitNorm) {
+      return { ...ing };
+    }
+
+    const subMatch =
+      (ing.ingredientId ? lookups.subById.get(ing.ingredientId) : undefined) ||
+      (ing.ingredientType === 'sub_recipe'
+        ? lookups.subByName.get(normRecipeLookupKey(ing.ingredientName))
+        : undefined);
+
+    if (ing.ingredientType === 'sub_recipe' || subMatch) {
+      if (!subMatch) {
+        return {
+          ...ing,
+          totalCost: Number((qty * Number(ing.costPerUnit || 0)).toFixed(2))
+        };
+      }
+      const yieldUnitNorm = normalizeUnitSymbol(subMatch.yieldUnit) || subMatch.yieldUnit;
+      const yieldQty = Number(subMatch.yieldQuantity || 0);
+      const subCostPerYield =
+        Number(subMatch.costPerYieldUnit || 0) > 0
+          ? Number(subMatch.costPerYieldUnit)
+          : yieldQty > 0
+          ? Number(subMatch.totalCost || 0) / yieldQty
+          : 0;
+
+      if (subCostPerYield > 0 && yieldUnitNorm && getUnitConversionFactor(unitNorm, yieldUnitNorm) !== null) {
+        const nextCostPerUnit = computeRecipeUnitCostFromStock(subCostPerYield, yieldUnitNorm, unitNorm);
+        return {
+          ...ing,
+          ingredientId: ing.ingredientId || subMatch.id,
+          ingredientType: 'sub_recipe',
+          stockUnit: yieldUnitNorm,
+          costPerUnit: nextCostPerUnit,
+          totalCost: Number((qty * nextCostPerUnit).toFixed(2))
+        };
+      }
+
+      return {
+        ...ing,
+        ingredientId: ing.ingredientId || subMatch.id,
+        ingredientType: 'sub_recipe',
+        stockUnit: yieldUnitNorm || ing.stockUnit,
+        totalCost: Number((qty * Number(ing.costPerUnit || 0)).toFixed(2))
+      };
+    }
+
+    const stockMatch =
+      (ing.ingredientId ? lookups.stockById.get(ing.ingredientId) : undefined) ||
+      lookups.stockByName.get(normRecipeLookupKey(ing.ingredientName));
+
+    if (!stockMatch) {
+      return {
+        ...ing,
+        totalCost: Number((qty * Number(ing.costPerUnit || 0)).toFixed(2))
+      };
+    }
+
+    const stockUnitNorm = normalizeUnitSymbol(stockMatch.unit) || stockMatch.unit;
+    if (stockUnitNorm && getUnitConversionFactor(unitNorm, stockUnitNorm) === null) {
+      // Incompatible units (e.g. pcs vs kg) — keep existing costPerUnit safely
+      return {
+        ...ing,
+        ingredientId: ing.ingredientId || stockMatch.id,
+        stockUnit: stockUnitNorm,
+        currentStock: stockMatch.currentStock,
+        totalCost: Number((qty * Number(ing.costPerUnit || 0)).toFixed(2))
+      };
+    }
+
+    const nextCostPerUnit =
+      stockMatch.costPrice > 0
+        ? computeRecipeUnitCostFromStock(stockMatch.costPrice, stockUnitNorm, unitNorm)
+        : Number(ing.costPerUnit || 0);
+
+    return {
+      ...ing,
+      ingredientId: ing.ingredientId || stockMatch.id,
+      stockUnit: stockUnitNorm || ing.stockUnit,
+      currentStock: stockMatch.currentStock,
+      costPerUnit: nextCostPerUnit,
+      totalCost: Number((qty * nextCostPerUnit).toFixed(2))
+    };
+  });
+};
+
+export const recalculateBatchRecipeCosts = (params: {
+  selectedDishes: Product[];
+  selectedSubRecipes: KitchenMasterRecipe[];
+  stockItems: StockItem[];
+  allProducts?: Product[];
+  allMasterRecipes: KitchenMasterRecipe[];
+}): {
+  dishUpdates: Array<{ id: string; updates: Partial<Product> }>;
+  subRecipeUpdates: Array<{ id: string; updates: Partial<KitchenMasterRecipe> }>;
+} => {
+  const rawProductStocks = (params.allProducts || []).filter(
+    p => p.itemType === 'raw_ingredient' || (!p.itemType && String(p.category || '').toLowerCase().includes('raw'))
+  );
+
+  const lookups = buildCostLookupMaps(params.stockItems, rawProductStocks, params.allMasterRecipes);
+
+  // Two passes for selected prep/sub-recipes so nested sub-recipe costs propagate cleanly
+  const updatedSubById = new Map<string, KitchenMasterRecipe>();
+  for (let pass = 0; pass < 2; pass++) {
+    params.selectedSubRecipes.forEach(sub => {
+      const nextIngredients = recalculateRecipeIngredientsCost(sub.ingredients || [], lookups);
+      const nextTotalCost = Number(
+        nextIngredients.reduce((s, i) => s + Number(i.totalCost || 0), 0).toFixed(2)
+      );
+      const yieldQty = Number(sub.yieldQuantity || 1);
+      const nextCostPerYield =
+        yieldQty > 0 ? Number((nextTotalCost / yieldQty).toFixed(4)) : nextTotalCost;
+
+      const updatedSub: KitchenMasterRecipe = {
+        ...sub,
+        ingredients: nextIngredients,
+        totalCost: nextTotalCost,
+        costPerYieldUnit: nextCostPerYield
+      };
+      updatedSubById.set(sub.id, updatedSub);
+      lookups.subById.set(sub.id, updatedSub);
+      const k = normRecipeLookupKey(sub.name);
+      if (k) lookups.subByName.set(k, updatedSub);
+    });
+  }
+
+  const subRecipeUpdates = Array.from(updatedSubById.values()).map(updated => ({
+    id: updated.id,
+    updates: {
+      ingredients: updated.ingredients,
+      totalCost: updated.totalCost,
+      costPerYieldUnit: updated.costPerYieldUnit
+    }
+  }));
+
+  const dishUpdates = params.selectedDishes.map(dish => {
+    const nextIngredients = recalculateRecipeIngredientsCost(dish.recipeIngredients || [], lookups);
+    const nextStandardCost = Number(
+      nextIngredients.reduce((s, i) => s + Number(i.totalCost || 0), 0).toFixed(2)
+    );
+    const nextPortionRecipes = (dish.portionRecipes || []).map(pr => ({
+      ...pr,
+      ingredients: recalculateRecipeIngredientsCost(pr.ingredients || [], lookups)
+    }));
+
+    const hasMapped =
+      nextIngredients.length > 0 ||
+      nextPortionRecipes.some(pr => (pr.ingredients || []).length > 0);
+
+    const updates: Partial<Product> = {
+      recipeIngredients: nextIngredients,
+      ...(dish.portionRecipes ? { portionRecipes: nextPortionRecipes } : {}),
+      ...(hasMapped
+        ? { costPrice: nextStandardCost > 0 ? nextStandardCost : 0 }
+        : {})
+    };
+
+    return { id: dish.id, updates };
+  });
+
+  return { dishUpdates, subRecipeUpdates };
 };

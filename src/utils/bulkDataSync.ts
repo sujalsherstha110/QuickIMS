@@ -1339,13 +1339,18 @@ export const buildBulkSyncPlan = (params: {
   const allCandidateDishes = [...menuProducts, ...syntheticDishesForRecipes];
   const dishById = new Map<string, Product>();
   const dishBySku = new Map<string, Product>();
-  const dishByName = new Map<string, Product>();
+  const dishesByName = new Map<string, Product[]>();
   const syntheticDishIds = new Set(syntheticDishesForRecipes.map(d => d.id));
 
   allCandidateDishes.forEach(d => {
     dishById.set(d.id, d);
     if (d.sku) dishBySku.set(normalizeKey(d.sku), d);
-    dishByName.set(normalizeKey(d.name), d);
+    const nk = normalizeKey(d.name);
+    if (nk) {
+      const arr = dishesByName.get(nk) || [];
+      arr.push(d);
+      dishesByName.set(nk, arr);
+    }
   });
 
   const masterRecipeById = new Map<string, KitchenMasterRecipe>();
@@ -1371,12 +1376,28 @@ export const buildBulkSyncPlan = (params: {
 
   const groupedRecipeRows = new Map<string, RecipeGroup>();
   const recipeWarnings: string[] = [];
+  const duplicateDishWarned = new Set<string>();
 
   parsed.recipeRows.forEach(r => {
     let dish: Product | undefined;
     if (r.dishId) dish = dishById.get(r.dishId);
     if (!dish && r.dishSku) dish = dishBySku.get(normalizeKey(r.dishSku));
-    if (!dish && r.dishName) dish = dishByName.get(normalizeKey(r.dishName));
+    if (!dish && r.dishName) {
+      const candidates = dishesByName.get(normalizeKey(r.dishName)) || [];
+      if (candidates.length === 1) {
+        dish = candidates[0];
+      } else if (candidates.length > 1) {
+        const catNorm = normalizeKey(r.dishCategory || '');
+        dish = (catNorm ? candidates.find(c => normalizeKey(c.category) === catNorm) : undefined) || candidates[0];
+        const warnKey = `${normalizeKey(r.dishName)}::${catNorm}`;
+        if (!duplicateDishWarned.has(warnKey)) {
+          duplicateDishWarned.add(warnKey);
+          recipeWarnings.push(
+            `Multiple menu items named "${r.dishName}" exist (${candidates.map(c => c.category || 'Uncategorized').join(', ')}) — matched "${dish.category || dish.name}". Verify other categories separately.`
+          );
+        }
+      }
+    }
 
     const normDishKey = normalizeKey(r.dishName || r.dishSku || r.dishId);
     const meta = parsed.recipeCardMeta?.[normDishKey];
@@ -2257,34 +2278,124 @@ export const downloadStockSampleFile = (format: 'xlsx' | 'csv') => {
   }
 };
 
-export const downloadRecipesFile = (products: Product[], stockItems: StockItem[], format: 'xlsx' | 'csv') => {
+export const buildSubRecipeExportRows = (subRecipes: KitchenMasterRecipe[], stockItems: StockItem[]) => {
+  const stockMap = new Map((stockItems || []).map(s => [s.id, s]));
+  const rows: Record<string, any>[] = [];
+
+  (subRecipes || [])
+    .slice()
+    .sort((a, b) => String(a.name || '').localeCompare(String(b.name || '')))
+    .forEach(sub => {
+      const ings = sub.ingredients || [];
+      if (ings.length === 0) {
+        rows.push({
+          SubRecipeID: sub.id,
+          SubRecipeName: sub.name,
+          Category: sub.category || 'Prep & Sub-Recipes',
+          YieldQuantity: Number(sub.yieldQuantity || 1),
+          YieldUnit: normalizeUnitSymbol(sub.yieldUnit) || sub.yieldUnit || 'batch',
+          TotalBatchCost: Number(Number(sub.totalCost || 0).toFixed(2)),
+          CostPerYieldUnit: Number(Number(sub.costPerYieldUnit || 0).toFixed(2)),
+          IngredientID: '',
+          IngredientName: '',
+          IngredientType: 'stock',
+          IngredientUnit: '',
+          IngredientCostPrice: 0,
+          QuantityRequired: 0,
+          LineTotalCost: 0
+        });
+        return;
+      }
+      ings.forEach(ing => {
+        const matchedStock = stockMap.get(ing.ingredientId);
+        rows.push({
+          SubRecipeID: sub.id,
+          SubRecipeName: sub.name,
+          Category: sub.category || 'Prep & Sub-Recipes',
+          YieldQuantity: Number(sub.yieldQuantity || 1),
+          YieldUnit: normalizeUnitSymbol(sub.yieldUnit) || sub.yieldUnit || 'batch',
+          TotalBatchCost: Number(Number(sub.totalCost || 0).toFixed(2)),
+          CostPerYieldUnit: Number(Number(sub.costPerYieldUnit || 0).toFixed(2)),
+          IngredientID: matchedStock?.id || ing.ingredientId || '',
+          IngredientName: matchedStock?.name || ing.ingredientName || '',
+          IngredientType: ing.ingredientType || 'stock',
+          IngredientUnit: normalizeUnitSymbol(ing.unit || matchedStock?.unit) || '',
+          IngredientCostPrice: Number(ing.costPerUnit ?? matchedStock?.costPrice ?? 0),
+          QuantityRequired: Number(ing.quantityRequired || 0),
+          LineTotalCost: Number(Number(ing.totalCost || 0).toFixed(2))
+        });
+      });
+    });
+
+  return rows;
+};
+
+export const downloadRecipesFile = (
+  products: Product[],
+  stockItems: StockItem[],
+  format: 'xlsx' | 'csv',
+  subRecipes: KitchenMasterRecipe[] = []
+) => {
   const dateTag = new Date().toISOString().slice(0, 10);
   const rows = buildRecipeExportRows(products, stockItems);
+  const subRecipeRows = buildSubRecipeExportRows(subRecipes, stockItems);
+
   if (format === 'csv') {
-    if (rows.length === 0) return false;
-    triggerCsvDownload(Object.keys(rows[0]), rows, `recipes_bom_export_${dateTag}.csv`);
+    const csvRows = rows.length > 0 ? rows : subRecipeRows;
+    if (csvRows.length === 0) return false;
+    const filename = rows.length > 0 ? `recipes_bom_export_${dateTag}.csv` : `prep_sub_recipes_export_${dateTag}.csv`;
+    triggerCsvDownload(Object.keys(csvRows[0]), csvRows, filename);
     return true;
   }
 
-  // For Excel, include Recipes_BOM + Stock_Ingredients + Menu_Items reference tabs so editing is effortless
+  // For Excel, include Recipes_BOM + Prep_Sub_Recipes (if any) + Stock_Ingredients + Menu_Items reference tabs
   const wb = XLSX.utils.book_new();
   const menuRows = buildMenuExportRows(products);
   const stockRows = buildStockExportRows(stockItems);
 
-  const safeRecipes = rows.length > 0 ? rows : [{
-    DishID: menuRows[0]?.ID || '',
-    DishSKU: menuRows[0]?.SKU || '',
-    DishName: menuRows[0]?.Name || 'Sample Dish Name',
-    IngredientID: stockRows[0]?.ID || '',
-    IngredientSKU: stockRows[0]?.SKU || 'RAW-101',
-    IngredientName: stockRows[0]?.Name || 'Sample Ingredient',
-    IngredientCategory: stockRows[0]?.Category || 'Pantry',
-    IngredientUnit: stockRows[0]?.Unit || 'g',
-    IngredientCostPrice: stockRows[0]?.CostPrice ?? 0,
-    QuantityRequired: 100
-  }];
+  const fallbackUnmappedRows =
+    rows.length === 0 && menuRows.length > 0
+      ? menuRows.map(m => ({
+          DishID: m.ID,
+          DishSKU: m.SKU,
+          DishName: m.Name,
+          IngredientID: '',
+          IngredientSKU: '',
+          IngredientName: '',
+          IngredientCategory: 'Pantry',
+          IngredientUnit: 'g',
+          IngredientCostPrice: 0,
+          QuantityRequired: 0,
+          LineTotalCost: 0
+        }))
+      : [];
 
-  XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(safeRecipes), 'Recipes_BOM');
+  const safeRecipes =
+    rows.length > 0
+      ? rows
+      : fallbackUnmappedRows.length > 0
+      ? fallbackUnmappedRows
+      : subRecipeRows.length > 0
+      ? []
+      : [{
+          DishID: menuRows[0]?.ID || '',
+          DishSKU: menuRows[0]?.SKU || '',
+          DishName: menuRows[0]?.Name || 'Sample Dish Name',
+          IngredientID: stockRows[0]?.ID || '',
+          IngredientSKU: stockRows[0]?.SKU || 'RAW-101',
+          IngredientName: stockRows[0]?.Name || 'Sample Ingredient',
+          IngredientCategory: stockRows[0]?.Category || 'Pantry',
+          IngredientUnit: stockRows[0]?.Unit || 'g',
+          IngredientCostPrice: stockRows[0]?.CostPrice ?? 0,
+          QuantityRequired: 100
+        }];
+
+  if (safeRecipes.length > 0) {
+    XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(safeRecipes), 'Recipes_BOM');
+  }
+  if (subRecipeRows.length > 0) {
+    XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(subRecipeRows), 'Prep_Sub_Recipes');
+  }
   if (stockRows.length > 0) {
     XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(stockRows), 'Stock_Ingredients');
   }
