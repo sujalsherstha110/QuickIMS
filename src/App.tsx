@@ -3,6 +3,7 @@ import { AppProvider, useApp } from './context/AppContext';
 import { AppShell } from './components/layout/AppShell';
 import { StaffPortalActivationModal } from './components/auth/StaffPortalActivationModal';
 import { isTabAllowedForStaffPermissions, getDefaultTabForStaff } from './utils/staffPermissionUtils';
+import { safeGetStorageFlag, safeSetStorageFlag } from './utils/safeStorage';
 import { Loader2, ShieldAlert } from 'lucide-react';
 
 // Direct imports for reliable, instant navigation across all views without dynamic chunk load errors
@@ -144,7 +145,7 @@ const MainContent: React.FC = () => {
   const currentStaff = activeStaffUser || activePOSStaff;
 
   const [activeTab, setActiveTab] = useState<string>(() => {
-    const savedTab = localStorage.getItem('quickims_active_tab');
+    const savedTab = safeGetStorageFlag('quickims_active_tab');
     const normalizedSaved = savedTab === 'floor-config' ? 'tables' : savedTab;
     if (normalizedSaved && isTabAllowedForStaffPermissions(normalizedSaved, currentStaff)) {
       return normalizedSaved;
@@ -159,7 +160,7 @@ const MainContent: React.FC = () => {
       prevStaffIdRef.current = currentStaff.id;
       const targetTab = getDefaultTabForStaff(currentStaff);
       setActiveTab(targetTab);
-      localStorage.setItem('quickims_active_tab', targetTab);
+      safeSetStorageFlag('quickims_active_tab', targetTab);
       return;
     }
 
@@ -173,7 +174,7 @@ const MainContent: React.FC = () => {
       const fallbackTab = getDefaultTabForStaff(currentStaff);
       if (fallbackTab !== activeTab) {
         setActiveTab(fallbackTab);
-        localStorage.setItem('quickims_active_tab', fallbackTab);
+        safeSetStorageFlag('quickims_active_tab', fallbackTab);
       }
     }
   }, [currentStaff?.id, currentStaff?.permissions, activeTab]);
@@ -183,14 +184,14 @@ const MainContent: React.FC = () => {
     if (!isTabAllowedForStaffPermissions(normalized, currentStaff)) {
       const fallbackTab = getDefaultTabForStaff(currentStaff);
       setActiveTab(fallbackTab);
-      localStorage.setItem('quickims_active_tab', fallbackTab);
+      safeSetStorageFlag('quickims_active_tab', fallbackTab);
       return;
     }
     setActiveTab(normalized);
-    localStorage.setItem('quickims_active_tab', normalized);
+    safeSetStorageFlag('quickims_active_tab', normalized);
   }, [currentStaff]);
   const [darkMode, setDarkMode] = useState<boolean>(() => {
-    const saved = localStorage.getItem('quickims_theme');
+    const saved = safeGetStorageFlag('quickims_theme');
     if (saved !== null) {
       return saved === 'dark';
     }
@@ -202,11 +203,11 @@ const MainContent: React.FC = () => {
     if (darkMode) {
       root.classList.add('dark');
       root.style.colorScheme = 'dark';
-      localStorage.setItem('quickims_theme', 'dark');
+      safeSetStorageFlag('quickims_theme', 'dark');
     } else {
       root.classList.remove('dark');
       root.style.colorScheme = 'light';
-      localStorage.setItem('quickims_theme', 'light');
+      safeSetStorageFlag('quickims_theme', 'light');
     }
   }, [darkMode]);
 
@@ -324,7 +325,9 @@ const AppRouter: React.FC = () => {
       ) : firebaseUser && !firebaseUser.emailVerified && !isDemoSession && !activeStaffUser ? (
         <EmailVerificationView />
       ) : (
-        <MainContent />
+        <ViewErrorBoundary resetKey={activeStaffUser?.id || firebaseUser?.uid || 'session'}>
+          <MainContent />
+        </ViewErrorBoundary>
       )}
     </>
   );

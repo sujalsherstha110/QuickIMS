@@ -68,6 +68,17 @@ import {
   normalizeAuditLogEntry,
   resolveAuditActor
 } from '../utils/auditLogUtils';
+import {
+  buildSyncedFloorAndTableState,
+  chunkArray,
+  filterAndNormalizeProductsForTenant,
+  reconcileSyncedSalesInvoices
+} from '../utils/cloudSyncHelpers';
+import {
+  safeGetStorageFlag,
+  safeReadJsonArray,
+  safeSetStorageFlag
+} from '../utils/safeStorage';
 import { 
   INITIAL_COMPANY_SETTINGS, INITIAL_PRODUCTS, INITIAL_CUSTOMERS, 
   INITIAL_SUPPLIERS, INITIAL_WAREHOUSES, INITIAL_SALES_INVOICES, 
@@ -653,12 +664,35 @@ const isDummyStaff = (s: any): boolean => {
   return false;
 };
 
+// Coalesced, non-blocking localStorage persistence that skips redundant initial mount writes
+function useDeferredStorageSync<T>(key: string, value: T, extraKey?: string) {
+  const didMountRef = useRef(false);
+  useEffect(() => {
+    if (!didMountRef.current) {
+      didMountRef.current = true;
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      try {
+        const serialized = JSON.stringify(value);
+        localStorage.setItem(key, serialized);
+        if (extraKey) {
+          localStorage.setItem(extraKey, serialized);
+        }
+      } catch {
+        // Ignore storage quota errors
+      }
+    }, 50);
+    return () => window.clearTimeout(timer);
+  }, [key, value, extraKey]);
+}
+
 export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   // Synchronously resolve initial tenant and clear any stale localStorage from a different restaurant BEFORE any useState reads it
   const initialTenantBootRef = useRef<string | null>(null);
   if (initialTenantBootRef.current === null && typeof window !== 'undefined') {
     const resolvedId = computeInitialRestaurantId();
-    const lastTenantId = localStorage.getItem(LAST_TENANT_STORAGE_KEY);
+    const lastTenantId = safeGetStorageFlag(LAST_TENANT_STORAGE_KEY);
     const hasTenantMismatch = Boolean(
       resolvedId !== 'restro_guest' &&
       ((lastTenantId && lastTenantId !== resolvedId) ||
@@ -668,8 +702,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       clearTenantLocalStorage();
     }
     if (resolvedId !== 'restro_guest') {
-      localStorage.setItem(LAST_TENANT_STORAGE_KEY, resolvedId);
-      localStorage.setItem('quickims_restaurant_id', resolvedId);
+      safeSetStorageFlag(LAST_TENANT_STORAGE_KEY, resolvedId);
+      safeSetStorageFlag('quickims_restaurant_id', resolvedId);
     }
     initialTenantBootRef.current = resolvedId;
   }
@@ -717,9 +751,11 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const [currentWarehouseId, setCurrentWarehouseId] = useState<string>('wh-main');
   const [isSyncing, setIsSyncing] = useState<boolean>(false);
 
-  // Validate connection to Firestore at initialization
+  // Validate connection to Firestore after startup hydration so it never competes with tenant data loading
   useEffect(() => {
-    const testConnection = async () => {
+    let cancelled = false;
+    const timer = window.setTimeout(async () => {
+      if (cancelled) return;
       if (typeof navigator !== 'undefined' && !navigator.onLine) {
         console.info('Cloud Firestore: Operating in offline mode (navigator.onLine is false).');
         return;
@@ -730,10 +766,11 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           new Promise((_, reject) => setTimeout(() => reject(new Error('timeout')), 3000))
         ]);
       } catch (error) {
+        if (cancelled) return;
         const errMsg = error instanceof Error ? error.message : String(error);
         if (
-          errMsg.includes('the client is offline') || 
-          errMsg.includes('unavailable') || 
+          errMsg.includes('the client is offline') ||
+          errMsg.includes('unavailable') ||
           errMsg.includes('timeout') ||
           (error as any)?.code === 'unavailable'
         ) {
@@ -742,8 +779,11 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           console.warn('Firestore initial connection status:', errMsg);
         }
       }
+    }, 1500);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
     };
-    testConnection();
   }, []);
 
   // Listen to Firebase Auth state
@@ -1519,169 +1559,85 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const [lastCloudSyncTimestamp, setLastCloudSyncTimestamp] = useState<number>(Date.now());
 
   const [units, setUnits] = useState<UnitDefinition[]>(() => {
-    const cached = localStorage.getItem('quickims_units');
-    return cached ? JSON.parse(cached) : INITIAL_UNITS;
+    const parsed = safeReadJsonArray<UnitDefinition>('quickims_units', INITIAL_UNITS);
+    return parsed.length > 0 ? parsed : INITIAL_UNITS;
   });
 
   const [customers, setCustomers] = useState<Customer[]>(() => {
-    const isCleared = localStorage.getItem('quickims_data_cleared') === 'true';
-    if (isCleared) return [DEFAULT_WALKIN_CUSTOMER];
-
-    const cached = localStorage.getItem('quickims_customers');
-    if (cached) {
-      try {
-        const parsed = JSON.parse(cached);
-        const hasHardwareCust = parsed.some((c: any) => c.id === 'cust-bhattarai-res' || c.name?.toLowerCase().includes('hardware'));
-        if (hasHardwareCust) return [DEFAULT_WALKIN_CUSTOMER];
-        return parsed.length > 0 ? parsed : [DEFAULT_WALKIN_CUSTOMER];
-      } catch {
-        return [DEFAULT_WALKIN_CUSTOMER];
-      }
-    }
-    return [DEFAULT_WALKIN_CUSTOMER];
+    if (safeGetStorageFlag('quickims_data_cleared') === 'true') return [DEFAULT_WALKIN_CUSTOMER];
+    const parsed = safeReadJsonArray<Customer>('quickims_customers', [DEFAULT_WALKIN_CUSTOMER]);
+    const hasHardwareCust = parsed.some((c: any) => c?.id === 'cust-bhattarai-res' || c?.name?.toLowerCase?.().includes('hardware'));
+    if (hasHardwareCust) return [DEFAULT_WALKIN_CUSTOMER];
+    return parsed.length > 0 ? parsed : [DEFAULT_WALKIN_CUSTOMER];
   });
 
   const [suppliers, setSuppliers] = useState<Supplier[]>(() => {
-    const isCleared = localStorage.getItem('quickims_data_cleared') === 'true';
-    if (isCleared) return [];
-
-    const cached = localStorage.getItem('quickims_suppliers');
-    if (cached) {
-      try {
-        const parsed = JSON.parse(cached);
-        const hasHardwareSup = parsed.some((s: any) => s.id === 'sup-panchakanya' || s.name?.includes('Panchakanya'));
-        if (hasHardwareSup) return [];
-        return parsed;
-      } catch {
-        return [];
-      }
-    }
-    return [];
+    if (safeGetStorageFlag('quickims_data_cleared') === 'true') return [];
+    const parsed = safeReadJsonArray<Supplier>('quickims_suppliers', []);
+    const hasHardwareSup = parsed.some((s: any) => s?.id === 'sup-panchakanya' || s?.name?.includes?.('Panchakanya'));
+    if (hasHardwareSup) return [];
+    return parsed;
   });
 
   const [warehouses, setWarehouses] = useState<Warehouse[]>(() => {
-    const cached = localStorage.getItem('quickims_warehouses');
-    if (cached) {
-      try {
-        const parsed = JSON.parse(cached);
-        const hasHardwareWh = parsed.some((w: any) => w.id === 'wh-godown' || w.name?.includes('Kalanki'));
-        return hasHardwareWh ? RESTAURANT_WAREHOUSES : parsed;
-      } catch {
-        return RESTAURANT_WAREHOUSES;
-      }
-    }
-    return RESTAURANT_WAREHOUSES;
+    const parsed = safeReadJsonArray<Warehouse>('quickims_warehouses', RESTAURANT_WAREHOUSES);
+    if (parsed.length === 0) return RESTAURANT_WAREHOUSES;
+    const hasHardwareWh = parsed.some((w: any) => w?.id === 'wh-godown' || w?.name?.includes?.('Kalanki'));
+    return hasHardwareWh ? RESTAURANT_WAREHOUSES : parsed;
   });
 
   const [sales, setSales] = useState<SaleInvoice[]>(() => {
-    const isCleared = localStorage.getItem('quickims_data_cleared') === 'true';
-    if (isCleared) return [];
-
-    const cached = localStorage.getItem('quickims_sales');
-    if (cached) {
-      try {
-        const parsed = JSON.parse(cached);
-        const hasHardwareSale = parsed.some((s: any) => s.items?.some((i: any) => i.sku?.startsWith('PVC-') || i.sku?.startsWith('SAN-')));
-        if (hasHardwareSale) return [];
-        return Array.isArray(parsed) ? parsed.map((s: SaleInvoice) => normalizeSaleInvoicePayment(s)) : [];
-      } catch {
-        return [];
-      }
-    }
-    return [];
+    if (safeGetStorageFlag('quickims_data_cleared') === 'true') return [];
+    const parsed = safeReadJsonArray<SaleInvoice>('quickims_sales', []);
+    const hasHardwareSale = parsed.some((s: any) => Array.isArray(s?.items) && s.items.some((i: any) => i?.sku?.startsWith?.('PVC-') || i?.sku?.startsWith?.('SAN-')));
+    if (hasHardwareSale) return [];
+    return parsed.map((s: SaleInvoice) => normalizeSaleInvoicePayment(s));
   });
 
   const [purchases, setPurchases] = useState<PurchaseInvoice[]>(() => {
-    const isCleared = localStorage.getItem('quickims_data_cleared') === 'true';
-    if (isCleared) return [];
-
-    const cached = localStorage.getItem('quickims_purchases');
-    if (cached) {
-      try {
-        const parsed = JSON.parse(cached);
-        const hasHardwarePur = parsed.some((p: any) => p.items?.some((i: any) => i.sku?.startsWith('PVC-')));
-        if (hasHardwarePur) return [];
-        return parsed;
-      } catch {
-        return [];
-      }
-    }
-    return [];
+    if (safeGetStorageFlag('quickims_data_cleared') === 'true') return [];
+    const parsed = safeReadJsonArray<PurchaseInvoice>('quickims_purchases', []);
+    const hasHardwarePur = parsed.some((p: any) => Array.isArray(p?.items) && p.items.some((i: any) => i?.sku?.startsWith?.('PVC-')));
+    if (hasHardwarePur) return [];
+    return parsed;
   });
 
   const [expenses, setExpenses] = useState<ExpenseRecord[]>(() => {
-    const isCleared = localStorage.getItem('quickims_data_cleared') === 'true';
-    if (isCleared) return [];
-
-    const cached = localStorage.getItem('quickims_expenses');
-    if (cached) {
-      try { return JSON.parse(cached); } catch { return []; }
-    }
-    return [];
+    if (safeGetStorageFlag('quickims_data_cleared') === 'true') return [];
+    return safeReadJsonArray<ExpenseRecord>('quickims_expenses', []);
   });
 
   const [stockMovements, setStockMovements] = useState<StockMovement[]>(() => {
-    const isCleared = localStorage.getItem('quickims_data_cleared') === 'true';
-    if (isCleared) return [];
-
-    const cached = localStorage.getItem('quickims_movements');
-    if (cached) {
-      try { return JSON.parse(cached); } catch { return []; }
-    }
-    return [];
+    if (safeGetStorageFlag('quickims_data_cleared') === 'true') return [];
+    return safeReadJsonArray<StockMovement>('quickims_movements', []);
   });
 
   const [stockAdjustments, setStockAdjustments] = useState<StockAdjustment[]>(() => {
-    const cached = localStorage.getItem('quickims_adjustments');
-    return cached ? JSON.parse(cached) : [];
+    return safeReadJsonArray<StockAdjustment>('quickims_adjustments', []);
   });
 
   const [stockTransfers, setStockTransfers] = useState<StockTransfer[]>(() => {
-    const cached = localStorage.getItem('quickims_transfers');
-    return cached ? JSON.parse(cached) : [];
+    return safeReadJsonArray<StockTransfer>('quickims_transfers', []);
   });
 
   // Kitchen Raw Stock Items (Clean slate, zero default seed data)
   const [stockItems, setStockItems] = useState<StockItem[]>(() => {
-    const isCleared = localStorage.getItem('quickims_data_cleared') === 'true';
-    if (isCleared) return [];
-
-    const cached = localStorage.getItem('quickims_stock_items');
-    if (cached) {
-      try {
-        const parsed = JSON.parse(cached);
-        if (Array.isArray(parsed)) return parsed;
-      } catch {
-        return [];
-      }
-    }
-    return [];
+    if (safeGetStorageFlag('quickims_data_cleared') === 'true') return [];
+    return safeReadJsonArray<StockItem>('quickims_stock_items', []);
   });
 
   // User-created Kitchen Raw Stock Categories
   const [customStockCategories, setCustomStockCategories] = useState<string[]>(() => {
-    const isCleared = localStorage.getItem('quickims_data_cleared') === 'true';
-    if (isCleared) return [];
-    const cached = localStorage.getItem('quickims_raw_categories');
-    if (cached) {
-      try {
-        const parsed = JSON.parse(cached);
-        if (Array.isArray(parsed)) return parsed;
-      } catch {
-        return [];
-      }
-    }
-    return [];
+    if (safeGetStorageFlag('quickims_data_cleared') === 'true') return [];
+    return safeReadJsonArray<string>('quickims_raw_categories', []);
   });
 
   const [quotations, setQuotations] = useState<Quotation[]>(() => {
-    const cached = localStorage.getItem('quickims_quotations');
-    return cached ? JSON.parse(cached) : [];
+    return safeReadJsonArray<Quotation>('quickims_quotations', []);
   });
 
   const [salesReturns, setSalesReturns] = useState<SalesReturn[]>(() => {
-    const cached = localStorage.getItem('quickims_returns');
-    return cached ? JSON.parse(cached) : [];
+    return safeReadJsonArray<SalesReturn>('quickims_returns', []);
   });
 
   // Restaurant states (Floor -> Section -> Layout Flow)
@@ -2091,7 +2047,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     const seen = new Map<string, StaffMember>();
     const removedIds: string[] = [];
 
-    list.forEach(member => {
+    (Array.isArray(list) ? list : []).forEach(member => {
+      if (!member || typeof member !== 'object') return;
       const cleanName = member.name ? member.name.trim().toLowerCase() : '';
       const cleanEmail = member.email ? member.email.trim().toLowerCase() : '';
       const cleanPhone = member.phone ? member.phone.trim() : '';
@@ -2172,11 +2129,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   useEffect(() => {
     if (printers.length === 0) {
       setPrinters(INITIAL_PRINTERS);
-      localStorage.setItem('quickims_printers', JSON.stringify(INITIAL_PRINTERS));
-    } else {
-      localStorage.setItem('quickims_printers', JSON.stringify(printers));
     }
-  }, [printers]);
+  }, [printers.length]);
+  useDeferredStorageSync('quickims_printers', printers);
 
   const [activePOSStaff, setActivePOSStaff] = useState<StaffMember | null>(() => readCachedStaffSession());
   const [activeStaffUser, setActiveStaffUser] = useState<StaffMember | null>(() => readCachedStaffSession());
@@ -2449,7 +2404,6 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           const cleanFloors = data.floors.filter((f: any) => f.name !== 'Terrace & Lounge');
           const finalFloors = cleanFloors.length > 0 ? cleanFloors : [{ id: 'flr-ground', name: 'Ground Floor', code: 'GF', description: 'Main Floor', active: true, order: 1 }];
           setFloors(finalFloors);
-          localStorage.setItem('quickims_floors', JSON.stringify(finalFloors));
         }
         if (Array.isArray(data.sections)) {
           const cleanSections = data.sections.filter((s: any) => 
@@ -2457,7 +2411,6 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             !['Indoor Dining', 'Espresso & Cocktail Bar', 'Garden Terrace'].includes(s.name)
           );
           setSections(cleanSections);
-          localStorage.setItem('quickims_sections', JSON.stringify(cleanSections));
         }
         if (Array.isArray(data.diningTables)) {
           const clean = data.diningTables.filter((t: any) => !isDummyTable(t)).map((t: any) => {
@@ -2497,8 +2450,6 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
               };
             });
             diningTablesRef.current = updated;
-            localStorage.setItem('quickims_tables', JSON.stringify(updated));
-            localStorage.setItem('restro_tables', JSON.stringify(updated));
             return updated;
           });
         }
@@ -2523,7 +2474,6 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         if (data && data.companyName) {
           settingsRef.current = data;
           setSettings(data);
-          localStorage.setItem('quickims_settings', JSON.stringify(data));
         }
       }
     }, (err) => {
@@ -2545,7 +2495,6 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         const list = snap.docs.map(d => ({ ...d.data(), id: d.id } as StaffMember)).filter(s => !isDummyStaff(s));
         const { cleanList } = deduplicateStaffMembers(list);
         setStaffMembers(cleanList);
-        localStorage.setItem('quickims_staff', JSON.stringify(cleanList));
 
         // Sync active staff sessions in real-time when permissions/role/PIN change from any device
         setActivePOSStaff(prev => {
@@ -2572,7 +2521,6 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         });
       } else {
         setStaffMembers([]);
-        localStorage.setItem('quickims_staff', '[]');
       }
     }, (err) => {
       console.warn('Staff onSnapshot listener note:', err);
@@ -2601,13 +2549,11 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         const merged = mergeAndSortAuditLogs(remote, recentLocal, 500);
         staffAuditLogsRef.current = merged;
         setStaffAuditLogs(merged);
-        localStorage.setItem('quickims_staff_audit_logs', JSON.stringify(merged));
       } else {
         const isCleared = localStorage.getItem('quickims_data_cleared') === 'true';
         const next = isCleared ? [] : recentLocal;
         staffAuditLogsRef.current = next;
         setStaffAuditLogs(next);
-        localStorage.setItem('quickims_staff_audit_logs', JSON.stringify(next));
       }
     }, (err) => {
       console.warn('Staff audit logs onSnapshot listener note:', err);
@@ -2655,7 +2601,6 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         const data = snap.data();
         if (Array.isArray(data.printers) && data.printers.length > 0) {
           setPrinters(data.printers);
-          localStorage.setItem('quickims_printers', JSON.stringify(data.printers));
         }
       }
     }, (err) => {
@@ -2679,11 +2624,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           .filter(p => !isDummyProduct(p) && p.name && (!p.restaurantId || p.restaurantId === listenerTenantId));
         productsRef.current = list;
         setProducts(list);
-        localStorage.setItem('quickims_products', JSON.stringify(list));
       } else if (listenerTenantId !== FRESH_BEANS_RESTRO_ID) {
         productsRef.current = [];
         setProducts([]);
-        localStorage.setItem('quickims_products', '[]');
       }
     }, (err) => {
       console.warn('Products onSnapshot listener note:', err);
@@ -2707,10 +2650,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           .map(d => ({ ...d.data(), id: d.id } as ProductCategory))
           .filter(c => !c.restaurantId || c.restaurantId === listenerTenantId);
         setCategories(list);
-        localStorage.setItem('quickims_categories', JSON.stringify(list));
       } else if (listenerTenantId !== FRESH_BEANS_RESTRO_ID) {
         setCategories([]);
-        localStorage.setItem('quickims_categories', '[]');
       }
     }, (err) => {
       console.warn('Categories onSnapshot listener note:', err);
@@ -2730,10 +2671,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       if (!snap.empty) {
         const list = snap.docs.map(d => ({ ...d.data(), id: d.id } as StockItem));
         setStockItems(list);
-        localStorage.setItem('quickims_stock_items', JSON.stringify(list));
       } else if (listenerTenantId !== FRESH_BEANS_RESTRO_ID) {
         setStockItems([]);
-        localStorage.setItem('quickims_stock_items', '[]');
       }
     }, (err) => {
       console.warn('Stock onSnapshot listener note:', err);
@@ -2812,63 +2751,34 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const staffAuditLogsRef = useRef<StaffAuditLog[]>(staffAuditLogs);
 
   const [staffShifts, setStaffShifts] = useState<StaffShiftDefinition[]>(() => {
-    const isCleared = localStorage.getItem('quickims_data_cleared') === 'true';
-    if (isCleared) return [];
-    const cached = localStorage.getItem('quickims_staff_shifts');
-    if (cached) {
-      try { return JSON.parse(cached); } catch { return INITIAL_SHIFTS; }
-    }
-    return INITIAL_SHIFTS;
+    if (safeGetStorageFlag('quickims_data_cleared') === 'true') return [];
+    const parsed = safeReadJsonArray<StaffShiftDefinition>('quickims_staff_shifts', INITIAL_SHIFTS);
+    return parsed;
   });
 
   const [staffRoles, setStaffRoles] = useState<StaffRoleDefinition[]>(() => {
-    const isCleared = localStorage.getItem('quickims_data_cleared') === 'true';
-    if (isCleared) return [];
-    const cached = localStorage.getItem('quickims_staff_roles');
-    if (cached) {
-      try { return JSON.parse(cached); } catch { return INITIAL_STAFF_ROLES; }
-    }
-    return INITIAL_STAFF_ROLES;
+    if (safeGetStorageFlag('quickims_data_cleared') === 'true') return [];
+    return safeReadJsonArray<StaffRoleDefinition>('quickims_staff_roles', INITIAL_STAFF_ROLES);
   });
 
   const [staffDepartments, setStaffDepartments] = useState<StaffDepartmentDefinition[]>(() => {
-    const isCleared = localStorage.getItem('quickims_data_cleared') === 'true';
-    if (isCleared) return [];
-    const cached = localStorage.getItem('quickims_staff_departments');
-    if (cached) {
-      try { return JSON.parse(cached); } catch { return INITIAL_STAFF_DEPARTMENTS; }
-    }
-    return INITIAL_STAFF_DEPARTMENTS;
+    if (safeGetStorageFlag('quickims_data_cleared') === 'true') return [];
+    return safeReadJsonArray<StaffDepartmentDefinition>('quickims_staff_departments', INITIAL_STAFF_DEPARTMENTS);
   });
 
   const [staffStatuses, setStaffStatuses] = useState<StaffStatusDefinition[]>(() => {
-    const isCleared = localStorage.getItem('quickims_data_cleared') === 'true';
-    if (isCleared) return [];
-    const cached = localStorage.getItem('quickims_staff_statuses');
-    if (cached) {
-      try { return JSON.parse(cached); } catch { return INITIAL_STAFF_STATUSES; }
-    }
-    return INITIAL_STAFF_STATUSES;
+    if (safeGetStorageFlag('quickims_data_cleared') === 'true') return [];
+    return safeReadJsonArray<StaffStatusDefinition>('quickims_staff_statuses', INITIAL_STAFF_STATUSES);
   });
 
   const [foodWasteRecords, setFoodWasteRecords] = useState<FoodWasteRecord[]>(() => {
-    const isCleared = localStorage.getItem('quickims_data_cleared') === 'true';
-    if (isCleared) return [];
-    const cached = localStorage.getItem('quickims_food_waste');
-    if (cached) {
-      try { return JSON.parse(cached); } catch { return []; }
-    }
-    return [];
+    if (safeGetStorageFlag('quickims_data_cleared') === 'true') return [];
+    return safeReadJsonArray<FoodWasteRecord>('quickims_food_waste', []);
   });
 
   const [masterRecipes, setMasterRecipes] = useState<KitchenMasterRecipe[]>(() => {
-    const isCleared = localStorage.getItem('quickims_data_cleared') === 'true';
-    if (isCleared) return [];
-    const cached = localStorage.getItem('quickims_master_recipes');
-    if (cached) {
-      try { return JSON.parse(cached); } catch { return []; }
-    }
-    return [];
+    if (safeGetStorageFlag('quickims_data_cleared') === 'true') return [];
+    return safeReadJsonArray<KitchenMasterRecipe>('quickims_master_recipes', []);
   });
   const masterRecipesRef = useRef<KitchenMasterRecipe[]>(masterRecipes);
   masterRecipesRef.current = masterRecipes;
@@ -2945,198 +2855,121 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   resetTenantRef.current = resetTenantInMemoryState;
 
-  // Local persistence sync
+  // Local persistence sync (deferred, single writer per state slice, skips initial mount)
   useEffect(() => {
     masterRecipesRef.current = masterRecipes;
-    localStorage.setItem('quickims_master_recipes', JSON.stringify(masterRecipes));
   }, [masterRecipes]);
-
   useEffect(() => {
-    localStorage.setItem('quickims_staff', JSON.stringify(staffMembers));
-  }, [staffMembers]);
+    staffAuditLogsRef.current = staffAuditLogs;
+  }, [staffAuditLogs]);
 
-  // Purge any legacy hardcoded dummy staff and deduplicate from state and localStorage
+  // Purge any legacy hardcoded dummy items once on mount only when actually present (returns prev otherwise)
   useEffect(() => {
     setStaffMembers(prev => {
       const cleanDummy = prev.filter(s => !isDummyStaff(s));
       const { cleanList, removedIds } = deduplicateStaffMembers(cleanDummy);
-      if (cleanList.length !== prev.length) {
-        localStorage.setItem('quickims_staff', JSON.stringify(cleanList));
-        const tenant = activeTenantRef.current;
-        if (removedIds.length > 0 && db && tenant && tenant !== 'restro_guest') {
-          removedIds.forEach(id => {
-            deleteDoc(doc(db, 'restaurants', tenant, 'staff', id)).catch(() => null);
-          });
-        }
+      if (cleanList.length === prev.length && removedIds.length === 0) return prev;
+      localStorage.setItem('quickims_staff', JSON.stringify(cleanList));
+      const tenant = activeTenantRef.current;
+      if (removedIds.length > 0 && db && tenant && tenant !== 'restro_guest') {
+        removedIds.forEach(id => {
+          deleteDoc(doc(db, 'restaurants', tenant, 'staff', id)).catch(() => null);
+        });
       }
       return cleanList;
     });
 
     setProducts(prev => {
       const clean = prev.filter(p => !isDummyProduct(p));
-      if (clean.length !== prev.length) {
-        localStorage.setItem('quickims_products', JSON.stringify(clean));
-      }
+      if (clean.length === prev.length) return prev;
+      localStorage.setItem('quickims_products', JSON.stringify(clean));
       return clean;
     });
 
     setDiningTables(prev => {
-      const clean = prev.filter(t => !isDummyTable(t)).map(t => {
+      let changed = false;
+      const clean = prev.filter(t => {
+        if (isDummyTable(t)) {
+          changed = true;
+          return false;
+        }
+        return true;
+      }).map(t => {
         if (['sec-indoor', 'sec-bar', 'sec-garden'].includes(t.sectionId || '') || ['Indoor Dining', 'Espresso & Cocktail Bar', 'Garden Terrace'].includes(t.sectionName || '')) {
+          changed = true;
           return { ...t, sectionId: undefined, sectionName: undefined };
         }
         return t;
       });
-      if (clean.length !== prev.length || clean.some((t, i) => t.sectionId !== prev[i]?.sectionId)) {
-        localStorage.setItem('quickims_tables', JSON.stringify(clean));
-        localStorage.setItem('restro_tables', JSON.stringify(clean));
-      }
+      if (!changed) return prev;
+      localStorage.setItem('quickims_tables', JSON.stringify(clean));
+      localStorage.setItem('restro_tables', JSON.stringify(clean));
       return clean;
     });
 
     setSections(prev => {
-      const clean = prev.filter(s => 
+      const clean = prev.filter(s =>
         !['sec-indoor', 'sec-bar', 'sec-garden'].includes(s.id) &&
         !['Indoor Dining', 'Espresso & Cocktail Bar', 'Garden Terrace'].includes(s.name)
       );
-      if (clean.length !== prev.length) {
-        localStorage.setItem('quickims_sections', JSON.stringify(clean));
-      }
+      if (clean.length === prev.length) return prev;
+      localStorage.setItem('quickims_sections', JSON.stringify(clean));
       return clean;
     });
 
     setFloors(prev => {
       const clean = prev.filter(f => f.name !== 'Terrace & Lounge');
       const finalFloors = clean.length > 0 ? clean : [{ id: 'flr-ground', name: 'Ground Floor', code: 'GF', description: 'Main Floor', active: true, order: 1 }];
-      if (clean.length !== prev.length) {
-        localStorage.setItem('quickims_floors', JSON.stringify(finalFloors));
-      }
+      if (clean.length === prev.length && prev.length > 0) return prev;
+      localStorage.setItem('quickims_floors', JSON.stringify(finalFloors));
       return finalFloors;
     });
 
     setKitchenTickets(prev => {
       const clean = prev.filter(k => !isDummyKot(k));
-      if (clean.length !== prev.length) {
-        localStorage.setItem('restro_kots', JSON.stringify(clean));
-      }
+      if (clean.length === prev.length) return prev;
+      localStorage.setItem('restro_kots', JSON.stringify(clean));
       return clean;
     });
   }, []);
 
-  useEffect(() => {
-    localStorage.setItem('quickims_attendance', JSON.stringify(attendanceRecords));
-  }, [attendanceRecords]);
-
-  useEffect(() => {
-    localStorage.setItem('quickims_table_drafts', JSON.stringify(tableDrafts));
-  }, [tableDrafts]);
-
-  useEffect(() => {
-    staffAuditLogsRef.current = staffAuditLogs;
-    localStorage.setItem('quickims_staff_audit_logs', JSON.stringify(staffAuditLogs));
-  }, [staffAuditLogs]);
-
-  useEffect(() => {
-    localStorage.setItem('quickims_staff_shifts', JSON.stringify(staffShifts));
-  }, [staffShifts]);
-
-  useEffect(() => {
-    localStorage.setItem('quickims_staff_roles', JSON.stringify(staffRoles));
-  }, [staffRoles]);
-
-  useEffect(() => {
-    localStorage.setItem('quickims_staff_departments', JSON.stringify(staffDepartments));
-  }, [staffDepartments]);
-
-  useEffect(() => {
-    localStorage.setItem('quickims_staff_statuses', JSON.stringify(staffStatuses));
-  }, [staffStatuses]);
-
-  useEffect(() => {
-    localStorage.setItem('quickims_food_waste', JSON.stringify(foodWasteRecords));
-  }, [foodWasteRecords]);
-  useEffect(() => {
-    localStorage.setItem('quickims_settings', JSON.stringify(settings));
-  }, [settings]);
-
-  useEffect(() => {
-    localStorage.setItem('quickims_floors', JSON.stringify(floors));
-  }, [floors]);
-
-  useEffect(() => {
-    localStorage.setItem('quickims_sections', JSON.stringify(sections));
-  }, [sections]);
-
-  useEffect(() => {
-    localStorage.setItem('quickims_tables', JSON.stringify(diningTables));
-  }, [diningTables]);
-
-  useEffect(() => {
-    localStorage.setItem('quickims_table_drafts', JSON.stringify(tableDrafts));
-  }, [tableDrafts]);
-
-  useEffect(() => {
-    localStorage.setItem('restro_kots', JSON.stringify(kitchenTickets));
-  }, [kitchenTickets]);
-
-  useEffect(() => {
-    localStorage.setItem('quickims_products', JSON.stringify(products));
-  }, [products]);
-
-  useEffect(() => {
-    localStorage.setItem('quickims_categories', JSON.stringify(categories));
-  }, [categories]);
-
-  useEffect(() => {
-    localStorage.setItem('quickims_customers', JSON.stringify(customers));
-  }, [customers]);
-
-  useEffect(() => {
-    localStorage.setItem('quickims_suppliers', JSON.stringify(suppliers));
-  }, [suppliers]);
-
-  useEffect(() => {
-    localStorage.setItem('quickims_warehouses', JSON.stringify(warehouses));
-  }, [warehouses]);
-
-  useEffect(() => {
-    localStorage.setItem('quickims_sales', JSON.stringify(sales));
-  }, [sales]);
-
-  useEffect(() => {
-    localStorage.setItem('quickims_purchases', JSON.stringify(purchases));
-  }, [purchases]);
-
-  useEffect(() => {
-    localStorage.setItem('quickims_expenses', JSON.stringify(expenses));
-  }, [expenses]);
-
-  useEffect(() => {
-    localStorage.setItem('quickims_movements', JSON.stringify(stockMovements));
-  }, [stockMovements]);
-
-  useEffect(() => {
-    localStorage.setItem('quickims_adjustments', JSON.stringify(stockAdjustments));
-  }, [stockAdjustments]);
-
-  useEffect(() => {
-    localStorage.setItem('quickims_transfers', JSON.stringify(stockTransfers));
-  }, [stockTransfers]);
-
-  useEffect(() => {
-    localStorage.setItem('quickims_quotations', JSON.stringify(quotations));
-  }, [quotations]);
-
-  useEffect(() => {
-    localStorage.setItem('quickims_returns', JSON.stringify(salesReturns));
-  }, [salesReturns]);
+  useDeferredStorageSync('quickims_master_recipes', masterRecipes);
+  useDeferredStorageSync('quickims_staff', staffMembers);
+  useDeferredStorageSync('quickims_attendance', attendanceRecords);
+  useDeferredStorageSync('quickims_table_drafts', tableDrafts);
+  useDeferredStorageSync('quickims_staff_audit_logs', staffAuditLogs);
+  useDeferredStorageSync('quickims_staff_shifts', staffShifts);
+  useDeferredStorageSync('quickims_staff_roles', staffRoles);
+  useDeferredStorageSync('quickims_staff_departments', staffDepartments);
+  useDeferredStorageSync('quickims_staff_statuses', staffStatuses);
+  useDeferredStorageSync('quickims_food_waste', foodWasteRecords);
+  useDeferredStorageSync('quickims_settings', settings);
+  useDeferredStorageSync('quickims_floors', floors);
+  useDeferredStorageSync('quickims_sections', sections);
+  useDeferredStorageSync('quickims_tables', diningTables, 'restro_tables');
+  useDeferredStorageSync('restro_kots', kitchenTickets);
+  useDeferredStorageSync('quickims_products', products);
+  useDeferredStorageSync('quickims_categories', categories);
+  useDeferredStorageSync('quickims_customers', customers);
+  useDeferredStorageSync('quickims_suppliers', suppliers);
+  useDeferredStorageSync('quickims_warehouses', warehouses);
+  useDeferredStorageSync('quickims_sales', sales);
+  useDeferredStorageSync('quickims_purchases', purchases);
+  useDeferredStorageSync('quickims_expenses', expenses);
+  useDeferredStorageSync('quickims_movements', stockMovements);
+  useDeferredStorageSync('quickims_adjustments', stockAdjustments);
+  useDeferredStorageSync('quickims_transfers', stockTransfers);
+  useDeferredStorageSync('quickims_stock_items', stockItems);
+  useDeferredStorageSync('quickims_raw_categories', customStockCategories);
+  useDeferredStorageSync('quickims_quotations', quotations);
+  useDeferredStorageSync('quickims_returns', salesReturns);
 
   const syncInFlightRef = useRef<{ tenantId: string; promise: Promise<{ success: boolean; message: string }> } | null>(null);
   const lastSyncThrottleRef = useRef<{ tenantId: string; timestamp: number }>({ tenantId: '', timestamp: 0 });
   const inFlightSaleIdsRef = useRef<Set<string>>(new Set());
   const inFlightTableSettleRef = useRef<Set<string>>(new Set());
 
-  // Comprehensive Multi-Device Cloud Sync Engine (Strictly Isolated Per Restaurant Tenant)
+  // Comprehensive Multi-Device Cloud Sync Engine (Strictly Isolated Per Restaurant Tenant, Concurrent Parallel Waves)
   const syncAllDataFromCloud = async (targetRestroId?: string): Promise<{ success: boolean; message: string }> => {
     const activeRestroId = targetRestroId || restaurantId;
     if (!activeRestroId || activeRestroId === 'restro_guest') {
@@ -3161,123 +2994,144 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       setIsSyncing(true);
       const isFreshBeansTenant = activeRestroId === FRESH_BEANS_RESTRO_ID;
 
-      try {
-      // 0. Company Settings
-      try {
-        let loadedSettings: CompanySettings | null = null;
-        const tenantSetSnap = await getDoc(doc(db, 'restaurants', activeRestroId, 'meta', 'settings')).catch(() => null);
-        if (tenantSetSnap && tenantSetSnap.exists()) {
-          loadedSettings = tenantSetSnap.data() as CompanySettings;
-        } else if (isFreshBeansTenant) {
-          const globalSetSnap = await getDoc(doc(db, 'settings', 'company')).catch(() => null);
-          if (globalSetSnap && globalSetSnap.exists()) {
-            loadedSettings = globalSetSnap.data() as CompanySettings;
-          }
+      const loadScopedCollection = async <T extends { id: string; restaurantId?: string }>(
+        subCollection: string,
+        legacyTopCollection?: string
+      ): Promise<T[]> => {
+        const [tSnap, gSnap] = await Promise.all([
+          getDocs(collection(db, 'restaurants', activeRestroId, subCollection)).catch(() => null),
+          legacyTopCollection && isFreshBeansTenant
+            ? getDocs(collection(db, legacyTopCollection)).catch(() => null)
+            : Promise.resolve(null)
+        ]);
+        const map = new Map<string, T>();
+        if (tSnap && !tSnap.empty) {
+          tSnap.docs.forEach(d => map.set(d.id, { ...d.data(), id: d.id } as T));
         }
+        if (gSnap && !gSnap.empty) {
+          gSnap.docs.forEach(d => {
+            const item = { ...d.data(), id: d.id } as T;
+            if (!map.has(item.id) && (item.restaurantId === activeRestroId || !item.restaurantId)) {
+              map.set(item.id, item);
+            }
+          });
+        }
+        return Array.from(map.values());
+      };
+
+      try {
+        // Fire ALL Firestore queries concurrently at t=0 so Dashboard, POS, KDS, and ledgers hydrate in 1 RTT
+        const priorityPromise = Promise.all([
+          getDoc(doc(db, 'restaurants', activeRestroId, 'meta', 'settings')).catch(() => null),
+          isFreshBeansTenant ? getDoc(doc(db, 'settings', 'company')).catch(() => null) : Promise.resolve(null),
+          getDocs(collection(db, 'restaurants', activeRestroId, 'products')).catch(() => null),
+          isFreshBeansTenant ? getDocs(collection(db, 'products')).catch(() => null) : Promise.resolve(null),
+          getDocs(collection(db, 'restaurants', activeRestroId, 'categories')).catch(() => null),
+          isFreshBeansTenant ? getDocs(collection(db, 'categories')).catch(() => null) : Promise.resolve(null),
+          getDoc(doc(db, 'restaurants', activeRestroId, 'meta', 'menu_hierarchy')).catch(() => null),
+          getDoc(doc(db, 'restaurants', activeRestroId, 'meta', 'floor_plan')).catch(() => null),
+          isFreshBeansTenant ? getDoc(doc(db, 'restaurant_meta', 'floor_plan')).catch(() => null) : Promise.resolve(null),
+          getDoc(doc(db, 'restaurants', activeRestroId, 'live_state', 'tables')).catch(() => null),
+          getDocs(collection(db, 'restaurants', activeRestroId, 'kitchen_tickets')).catch(() => null),
+          getDocs(collection(db, 'restaurants', activeRestroId, 'staff')).catch(() => null),
+          isFreshBeansTenant
+            ? getDocs(collection(db, 'staff_members')).catch(() => null)
+            : getDocs(query(collection(db, 'staff_members'), where('restaurantId', '==', activeRestroId))).catch(() => null),
+          getDoc(doc(db, 'restaurants', activeRestroId, 'meta', 'printers')).catch(() => null),
+          getDocs(collection(db, 'restaurants', activeRestroId, 'stock')).catch(() => null),
+          isFreshBeansTenant ? getDocs(collection(db, 'stock')).catch(() => null) : Promise.resolve(null),
+          getDocs(collection(db, 'restaurants', activeRestroId, 'raw_categories')).catch(() => null),
+          loadScopedCollection<SaleInvoice>('sales', 'sales'),
+          loadScopedCollection<ExpenseRecord>('expenses', 'expenses'),
+          loadScopedCollection<Customer>('customers', 'customers'),
+          loadScopedCollection<Supplier>('suppliers', 'suppliers')
+        ]);
+
+        const secondaryPromise = Promise.all([
+          loadScopedCollection<KitchenMasterRecipe>('master_recipes'),
+          loadScopedCollection<PurchaseInvoice>('purchases', 'purchases'),
+          loadScopedCollection<SalesReturn>('sales_returns', 'sales_returns'),
+          loadScopedCollection<StockMovement>('stock_movements'),
+          loadScopedCollection<StockAdjustment>('stock_adjustments'),
+          loadScopedCollection<StockTransfer>('stock_transfers'),
+          loadScopedCollection<Quotation>('quotations'),
+          loadScopedCollection<FoodWasteRecord>('food_waste'),
+          loadScopedCollection<AttendanceRecord>('attendance'),
+          loadScopedCollection<StaffAuditLog>('staff_audit_logs')
+        ]);
+
+        // 1. Apply Priority Wave (Dashboard KPIs, POS Menu, Floor Tables, KOT/BOT Tickets, Stock, Staff)
+        const [
+          tenantSetSnap,
+          globalSetSnap,
+          tenantProdSnap,
+          globalProdSnap,
+          tenantCatSnap,
+          globalCatSnap,
+          hierarchySnap,
+          tenantPlanSnap,
+          globalPlanSnap,
+          liveSnap,
+          ticketsSnap,
+          tenantStaffSnap,
+          scopedGlobalStaffSnap,
+          printersSnap,
+          tenantStockSnap,
+          globalStockSnap,
+          rawCatsSnap,
+          loadedSales,
+          loadedExpenses,
+          loadedCustomers,
+          loadedSuppliers
+        ] = await priorityPromise;
 
         if (activeTenantRef.current !== activeRestroId) {
           setIsSyncing(false);
           return { success: true, message: 'Tenant changed during sync.' };
         }
 
-        if (loadedSettings && loadedSettings.companyName) {
-          setSettings(loadedSettings);
-          localStorage.setItem('quickims_settings', JSON.stringify(loadedSettings));
+        // Settings
+        let resolvedSettings: CompanySettings = settingsRef.current;
+        if (tenantSetSnap && tenantSetSnap.exists()) {
+          const data = tenantSetSnap.data() as CompanySettings;
+          if (data && data.companyName) resolvedSettings = data;
+        } else if (globalSetSnap && globalSetSnap.exists()) {
+          const data = globalSetSnap.data() as CompanySettings;
+          if (data && data.companyName) resolvedSettings = data;
         } else {
-          const fallbackSettings = buildDefaultSettingsForTenant(
+          resolvedSettings = buildDefaultSettingsForTenant(
             activeRestroId,
             firebaseUser?.displayName || currentUser?.name || undefined,
             firebaseUser?.email || currentUser?.email || undefined
           );
-          setSettings(fallbackSettings);
-          localStorage.setItem('quickims_settings', JSON.stringify(fallbackSettings));
         }
-      } catch (setErr) {
-        console.warn('Sync settings warning:', setErr);
-      }
+        settingsRef.current = resolvedSettings;
+        setSettings(resolvedSettings);
 
-      // 1. Menu Items (Products)
-      let syncedProductsForHierarchy: Product[] = [];
-      try {
-        const tenantProdSnap = await getDocs(collection(db, 'restaurants', activeRestroId, 'products')).catch(() => null);
-        const prodsMap = new Map<string, Product>();
-
-        if (tenantProdSnap && !tenantProdSnap.empty) {
-          tenantProdSnap.docs.forEach(d => {
-            const p = { ...d.data(), id: d.id } as Product;
-            if (!isDummyProduct(p) && p.name) {
-              if (!p.restaurantId || p.restaurantId === activeRestroId) {
-                prodsMap.set(p.id, p);
-              } else {
-                // Foreign restaurant product accidentally written into this tenant subcollection
-                deleteDoc(doc(db, 'restaurants', activeRestroId, 'products', d.id)).catch(() => null);
-              }
-            }
+        // Products (strictly tenant-isolated without cross-tenant Fresh Beans reads)
+        const tenantProdDocs = tenantProdSnap && !tenantProdSnap.empty
+          ? tenantProdSnap.docs.map(d => ({ ...d.data(), id: d.id }))
+          : [];
+        const globalProdDocs = globalProdSnap && !globalProdSnap.empty
+          ? globalProdSnap.docs.map(d => ({ ...d.data(), id: d.id }))
+          : [];
+        const { products: combinedProducts, foreignProductIdsToDelete } = filterAndNormalizeProductsForTenant(
+          tenantProdDocs,
+          globalProdDocs,
+          activeRestroId,
+          isFreshBeansTenant,
+          isDummyProduct
+        );
+        if (foreignProductIdsToDelete.length > 0 && db) {
+          foreignProductIdsToDelete.forEach(pid => {
+            deleteDoc(doc(db, 'restaurants', activeRestroId, 'products', pid)).catch(() => null);
           });
         }
-
-        // Only check legacy global products if they explicitly belong to activeRestroId (or Fresh Beans legacy unscoped docs)
-        if (isFreshBeansTenant || prodsMap.size === 0) {
-          const globalProdSnap = await getDocs(collection(db, 'products')).catch(() => null);
-          if (globalProdSnap && !globalProdSnap.empty) {
-            globalProdSnap.docs.forEach(d => {
-              const p = { ...d.data(), id: d.id } as Product;
-              if (!isDummyProduct(p) && p.name && !prodsMap.has(p.id)) {
-                if (p.restaurantId === activeRestroId || (!p.restaurantId && isFreshBeansTenant)) {
-                  prodsMap.set(p.id, p);
-                }
-              }
-            });
-          }
-        }
-
-        // For non-Fresh-Beans / non-Demo accounts, strip & clean any leaked Fresh Beans product copies
-        if (!isFreshBeansTenant && activeRestroId !== 'restro_demo_preview' && prodsMap.size > 0) {
-          const [fbTenantProdSnap, fbGlobalProdSnap] = await Promise.all([
-            getDocs(collection(db, 'restaurants', FRESH_BEANS_RESTRO_ID, 'products')).catch(() => null),
-            getDocs(collection(db, 'products')).catch(() => null)
-          ]);
-          const freshBeansProdIds = new Set<string>();
-          fbTenantProdSnap?.docs.forEach(d => freshBeansProdIds.add(d.id));
-          fbGlobalProdSnap?.docs.forEach(d => {
-            const gd = d.data();
-            if (!gd?.restaurantId || gd.restaurantId === FRESH_BEANS_RESTRO_ID) {
-              freshBeansProdIds.add(d.id);
-            }
-          });
-          for (const [pid, prod] of Array.from(prodsMap.entries())) {
-            const hasForeignRestro = Boolean(prod.restaurantId && prod.restaurantId !== activeRestroId);
-            const isLeakedFreshBeansCopy = freshBeansProdIds.has(pid);
-            if (hasForeignRestro || isLeakedFreshBeansCopy) {
-              prodsMap.delete(pid);
-              deleteDoc(doc(db, 'restaurants', activeRestroId, 'products', pid)).catch(() => null);
-            }
-          }
-        }
-
-        if (activeTenantRef.current !== activeRestroId) {
-          setIsSyncing(false);
-          return { success: true, message: 'Tenant changed during sync.' };
-        }
-
-        const combinedProducts = Array.from(prodsMap.values()).map(p => ({
-          ...p,
-          isTaxInclusive: p.isTaxInclusive !== undefined ? p.isTaxInclusive : true,
-          taxRatePercent: p.taxRatePercent !== undefined ? p.taxRatePercent : 13
-        }));
-        syncedProductsForHierarchy = combinedProducts;
         productsRef.current = combinedProducts;
         setProducts(combinedProducts);
-        localStorage.setItem('quickims_products', JSON.stringify(combinedProducts));
-      } catch (prodErr) {
-        console.warn('Sync products warning:', prodErr);
-      }
 
-      // 2. Categories
-      try {
-        const tenantCatSnap = await getDocs(collection(db, 'restaurants', activeRestroId, 'categories')).catch(() => null);
+        // Categories
         const catsMap = new Map<string, ProductCategory>();
-
         if (tenantCatSnap && !tenantCatSnap.empty) {
           tenantCatSnap.docs.forEach(d => {
             const c = { ...d.data(), id: d.id } as ProductCategory;
@@ -3286,33 +3140,21 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             }
           });
         }
-
-        if (isFreshBeansTenant) {
-          const globalCatSnap = await getDocs(collection(db, 'categories')).catch(() => null);
-          if (globalCatSnap && !globalCatSnap.empty) {
-            globalCatSnap.docs.forEach(d => {
-              const c = { ...d.data(), id: d.id } as ProductCategory;
-              if (!catsMap.has(c.id) && (c.restaurantId === activeRestroId || !c.restaurantId)) {
-                catsMap.set(c.id, c);
-              }
-            });
-          }
+        if (globalCatSnap && !globalCatSnap.empty && isFreshBeansTenant) {
+          globalCatSnap.docs.forEach(d => {
+            const c = { ...d.data(), id: d.id } as ProductCategory;
+            if (!catsMap.has(c.id) && (c.restaurantId === activeRestroId || !c.restaurantId)) {
+              catsMap.set(c.id, c);
+            }
+          });
         }
+        setCategories(Array.from(catsMap.values()));
 
-        const combinedCats = Array.from(catsMap.values());
-        setCategories(combinedCats);
-        localStorage.setItem('quickims_categories', JSON.stringify(combinedCats));
-      } catch (catErr) {
-        console.warn('Sync categories warning:', catErr);
-      }
-
-      // 3. Menu Architecture Hierarchy (Departments, Categories, Subcategories, Prep styles, Colors)
-      try {
-        const hierarchySnap = await getDoc(doc(db, 'restaurants', activeRestroId, 'meta', 'menu_hierarchy')).catch(() => null);
+        // Menu Hierarchy
         if (hierarchySnap && hierarchySnap.exists()) {
           const hData = hierarchySnap.data();
           if (hData && hData.departments) {
-            const { cleaned, wasPolluted } = sanitizeMenuHierarchyForTenant(hData, syncedProductsForHierarchy, activeRestroId);
+            const { cleaned, wasPolluted } = sanitizeMenuHierarchyForTenant(hData, combinedProducts, activeRestroId);
             const finalHierarchy = cleaned || hData;
             setMenuHierarchy(finalHierarchy);
             localStorage.setItem('quickims_menu_hierarchy_v5', JSON.stringify(finalHierarchy));
@@ -3327,142 +3169,44 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           setMenuHierarchy(null);
           localStorage.removeItem('quickims_menu_hierarchy_v5');
         }
-      } catch (hErr) {
-        console.warn('Sync menu hierarchy warning:', hErr);
-      }
 
-      // 4. Floor Plan & Tables (Architectural layout + Live operational state)
-      try {
-        const [tenantPlanSnap, liveSnap] = await Promise.all([
-          getDoc(doc(db, 'restaurants', activeRestroId, 'meta', 'floor_plan')).catch(() => null),
-          getDoc(doc(db, 'restaurants', activeRestroId, 'live_state', 'tables')).catch(() => null)
-        ]);
-
-        let planData: any = tenantPlanSnap && tenantPlanSnap.exists() ? tenantPlanSnap.data() : null;
-        if (!planData && isFreshBeansTenant) {
-          const fallbackSnap = await getDoc(doc(db, 'restaurant_meta', 'floor_plan')).catch(() => null);
-          if (fallbackSnap && fallbackSnap.exists()) {
-            planData = fallbackSnap.data();
-          }
-        }
-
-        let activeFloors: RestaurantFloor[] = [];
-        if (planData && Array.isArray(planData.floors) && planData.floors.length > 0) {
-          activeFloors = planData.floors.filter((f: any) => f.name !== 'Terrace & Lounge');
-        }
-        if (activeFloors.length === 0) {
-          activeFloors = [{ id: 'flr-ground', name: 'Ground Floor', code: 'GF', description: 'Main Floor', active: true, order: 1 }];
-        }
-
-        let activeSections: RestaurantSection[] = [];
-        if (planData && Array.isArray(planData.sections)) {
-          activeSections = planData.sections.filter((s: any) => 
-            !['sec-indoor', 'sec-bar', 'sec-garden'].includes(s.id) &&
-            !['Indoor Dining', 'Espresso & Cocktail Bar', 'Garden Terrace'].includes(s.name)
-          );
-        }
-
-        setFloors(activeFloors);
-        localStorage.setItem('quickims_floors', JSON.stringify(activeFloors));
-        setSections(activeSections);
-        localStorage.setItem('quickims_sections', JSON.stringify(activeSections));
-
-        let baseLayoutTables: DiningTable[] = [];
-        if (planData && Array.isArray(planData.diningTables) && planData.diningTables.length > 0) {
-          baseLayoutTables = planData.diningTables.filter((t: any) => !isDummyTable(t)).map((t: any) => {
-            if (['sec-indoor', 'sec-bar', 'sec-garden'].includes(t.sectionId) || ['Indoor Dining', 'Espresso & Cocktail Bar', 'Garden Terrace'].includes(t.sectionName)) {
-              return { ...t, sectionId: undefined, sectionName: undefined };
-            }
-            return t;
-          });
-        }
-
-        let liveTables: DiningTable[] = [];
-        let liveDrafts: Record<string, TableDraftOrder> = {};
-
-        if (liveSnap && liveSnap.exists()) {
-          const liveData = liveSnap.data();
-          if (Array.isArray(liveData.tables) && liveData.tables.length > 0) {
-            liveTables = liveData.tables.filter((t: any) => !isDummyTable(t));
-          }
-          if (liveData.tableDrafts && typeof liveData.tableDrafts === 'object') {
-            liveDrafts = liveData.tableDrafts;
-          }
-        }
-
-        setTableDrafts(liveDrafts);
-        tableDraftsRef.current = liveDrafts;
-        localStorage.setItem('quickims_table_drafts', JSON.stringify(liveDrafts));
-
-        // 7 (Pre-load Kitchen Tickets before computing table metrics)
+        // Kitchen Tickets + Floor Plan & Tables
         let activeTicketsList: KitchenOrderTicket[] = [];
-        try {
-          const ticketsSnap = await getDocs(collection(db, 'restaurants', activeRestroId, 'kitchen_tickets')).catch(() => null);
-          if (ticketsSnap && !ticketsSnap.empty) {
-            const nowMs = Date.now();
-            const tickets = ticketsSnap.docs.map(d => ({ ...d.data(), id: d.id } as KitchenOrderTicket));
-            const expiredTickets = tickets.filter(k => isKotExpired(k, nowMs));
-            const freshTickets = tickets.filter(k => !isDummyKot(k) && !isKotExpired(k, nowMs));
-            if (expiredTickets.length > 0) {
-              purgeExpiredKOTsFromCloud(expiredTickets, activeRestroId);
-            }
-            activeTicketsList = freshTickets.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+        if (ticketsSnap && !ticketsSnap.empty) {
+          const nowMs = Date.now();
+          const tickets = ticketsSnap.docs.map(d => ({ ...d.data(), id: d.id } as KitchenOrderTicket));
+          const expiredTickets = tickets.filter(k => isKotExpired(k, nowMs));
+          const freshTickets = tickets.filter(k => !isDummyKot(k) && !isKotExpired(k, nowMs));
+          if (expiredTickets.length > 0) {
+            purgeExpiredKOTsFromCloud(expiredTickets, activeRestroId);
           }
-          setKitchenTickets(activeTicketsList);
-          kitchenTicketsRef.current = activeTicketsList;
-          localStorage.setItem('restro_kots', JSON.stringify(activeTicketsList));
-        } catch (tErr) {
-          console.warn('Sync kitchen tickets warning:', tErr);
+          activeTicketsList = freshTickets.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
         }
+        setKitchenTickets(activeTicketsList);
+        kitchenTicketsRef.current = activeTicketsList;
 
-        const mergedTables: DiningTable[] = baseLayoutTables.map(layoutT => {
-          const liveT = liveTables.find(lt => lt.id === layoutT.id);
-          const candidate: DiningTable = {
-            ...layoutT,
-            ...(liveT || {}),
-            status: (liveT && (liveT.status as any) !== 'billed' ? liveT.status : (layoutT.status || 'available')) as TableStatus
-          };
-          const metrics = computeTableMetrics(
-            candidate,
-            activeTicketsList,
-            liveDrafts,
-            baseLayoutTables,
-            settings.taxInclusivePricing !== false,
-            settings.defaultVatRate || 13
-          );
+        const planData: any = tenantPlanSnap && tenantPlanSnap.exists()
+          ? tenantPlanSnap.data()
+          : (globalPlanSnap && globalPlanSnap.exists() ? globalPlanSnap.data() : null);
+        const liveData: any = liveSnap && liveSnap.exists() ? liveSnap.data() : null;
 
-          if (metrics.status === 'available') {
-            return makeAvailableTable({
-              ...layoutT,
-              ...(liveT || {})
-            });
-          }
-
-          return {
-            ...layoutT,
-            ...(liveT || {}),
-            status: metrics.status,
-            currentGuests: liveT?.currentGuests ?? (metrics.status === 'seated' ? (layoutT.capacity || 2) : undefined),
-            assignedWaiter: liveT?.assignedWaiter || layoutT.assignedWaiter,
-            openedAt: liveT?.openedAt || Date.now(),
-            lastOrderAt: liveT?.lastOrderAt || Date.now(),
-            subtotal: metrics.subtotal,
-            totalWithTax: metrics.totalWithTax,
-            activeKOTCount: metrics.activeKOTCount
-          };
+        const { activeFloors, activeSections, liveDrafts, mergedTables } = buildSyncedFloorAndTableState({
+          planData,
+          liveData,
+          activeTicketsList,
+          isDummyTable,
+          taxInclusivePricing: resolvedSettings.taxInclusivePricing !== false,
+          defaultVatRate: resolvedSettings.defaultVatRate || 13
         });
 
+        setFloors(activeFloors);
+        setSections(activeSections);
+        setTableDrafts(liveDrafts);
+        tableDraftsRef.current = liveDrafts;
         setDiningTables(mergedTables);
         diningTablesRef.current = mergedTables;
-        localStorage.setItem('quickims_tables', JSON.stringify(mergedTables));
-        localStorage.setItem('restro_tables', JSON.stringify(mergedTables));
-      } catch (planErr) {
-        console.warn('Sync floor plan warning:', planErr);
-      }
 
-      // 5. Staff Members
-      try {
-        const tenantStaffSnap = await getDocs(collection(db, 'restaurants', activeRestroId, 'staff')).catch(() => null);
+        // Staff Members
         const staffMap = new Map<string, StaffMember>();
         if (tenantStaffSnap && !tenantStaffSnap.empty) {
           tenantStaffSnap.docs.forEach(d => {
@@ -3470,215 +3214,112 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             if (!isDummyStaff(s)) staffMap.set(s.id, s);
           });
         }
-        if (isFreshBeansTenant || staffMap.size === 0) {
-          const allStaffSnap = await getDocs(collection(db, 'staff_members')).catch(() => null);
-          if (allStaffSnap && !allStaffSnap.empty) {
-            allStaffSnap.docs.forEach(d => {
-              const s = { ...d.data(), id: d.id } as StaffMember;
-              if (!isDummyStaff(s) && !staffMap.has(s.id)) {
-                if (s.restaurantId === activeRestroId || (!s.restaurantId && isFreshBeansTenant)) {
-                  staffMap.set(s.id, s);
-                }
+        if (scopedGlobalStaffSnap && !scopedGlobalStaffSnap.empty) {
+          scopedGlobalStaffSnap.docs.forEach(d => {
+            const s = { ...d.data(), id: d.id } as StaffMember;
+            if (!isDummyStaff(s) && !staffMap.has(s.id)) {
+              if (s.restaurantId === activeRestroId || (!s.restaurantId && isFreshBeansTenant)) {
+                staffMap.set(s.id, s);
               }
-            });
-          }
+            }
+          });
         }
+        const { cleanList: cleanStaffList } = deduplicateStaffMembers(Array.from(staffMap.values()));
+        setStaffMembers(cleanStaffList);
 
-        const combinedStaff = Array.from(staffMap.values());
-        const { cleanList } = deduplicateStaffMembers(combinedStaff);
-        setStaffMembers(cleanList);
-        localStorage.setItem('quickims_staff', JSON.stringify(cleanList));
-      } catch (staffErr) {
-        console.warn('Sync staff warning:', staffErr);
-      }
-
-      // 6. Printers & Hardware Setup
-      try {
-        const printersSnap = await getDoc(doc(db, 'restaurants', activeRestroId, 'meta', 'printers')).catch(() => null);
+        // Printers
         if (printersSnap && printersSnap.exists()) {
           const prnData = printersSnap.data();
           if (Array.isArray(prnData.printers) && prnData.printers.length > 0) {
             setPrinters(prnData.printers);
-            localStorage.setItem('quickims_printers', JSON.stringify(prnData.printers));
           } else {
             setPrinters(INITIAL_PRINTERS);
           }
         } else {
           setPrinters(INITIAL_PRINTERS);
         }
-      } catch (prnErr) {
-        console.warn('Sync printers warning:', prnErr);
-      }
 
-      // 8. Kitchen Raw Stock & Raw Categories
-      try {
-        const [tenantStockSnap, rawCatsSnap] = await Promise.all([
-          getDocs(collection(db, 'restaurants', activeRestroId, 'stock')).catch(() => null),
-          getDocs(collection(db, 'restaurants', activeRestroId, 'raw_categories')).catch(() => null)
-        ]);
+        // Raw Stock & Raw Categories
         const stockMap = new Map<string, StockItem>();
         if (tenantStockSnap && !tenantStockSnap.empty) {
           tenantStockSnap.docs.forEach(d => stockMap.set(d.id, { ...d.data(), id: d.id } as StockItem));
         }
-        if (isFreshBeansTenant) {
-          const globalStockSnap = await getDocs(collection(db, 'stock')).catch(() => null);
-          if (globalStockSnap && !globalStockSnap.empty) {
-            globalStockSnap.docs.forEach(d => {
-              const s = { ...d.data(), id: d.id } as StockItem;
-              if (!stockMap.has(s.id) && (s.restaurantId === activeRestroId || !s.restaurantId)) {
-                stockMap.set(s.id, s);
-              }
-            });
-          }
+        if (globalStockSnap && !globalStockSnap.empty && isFreshBeansTenant) {
+          globalStockSnap.docs.forEach(d => {
+            const s = { ...d.data(), id: d.id } as StockItem;
+            if (!stockMap.has(s.id) && (s.restaurantId === activeRestroId || !s.restaurantId)) {
+              stockMap.set(s.id, s);
+            }
+          });
         }
-        const combinedStock = Array.from(stockMap.values());
-        setStockItems(combinedStock);
-        localStorage.setItem('quickims_stock_items', JSON.stringify(combinedStock));
-
+        setStockItems(Array.from(stockMap.values()));
         const rawCatsList = rawCatsSnap && !rawCatsSnap.empty
           ? rawCatsSnap.docs.map(d => String(d.data()?.name || '')).filter(Boolean)
           : [];
         setCustomStockCategories(rawCatsList);
         localStorage.setItem('quickims_raw_categories', JSON.stringify(rawCatsList));
-      } catch (stkErr) {
-        console.warn('Sync stock warning:', stkErr);
-      }
 
-      // 9. Tenant Operational Ledgers (Sales, Purchases, Customers, Suppliers, Expenses, Returns, Waste, Recipes, Attendance, Audits)
-      try {
-        const loadScopedCollection = async <T extends { id: string; restaurantId?: string }>(
-          subCollection: string,
-          legacyTopCollection?: string
-        ): Promise<T[]> => {
-          const map = new Map<string, T>();
-          const tSnap = await getDocs(collection(db, 'restaurants', activeRestroId, subCollection)).catch(() => null);
-          if (tSnap && !tSnap.empty) {
-            tSnap.docs.forEach(d => map.set(d.id, { ...d.data(), id: d.id } as T));
-          }
-          if (legacyTopCollection && isFreshBeansTenant) {
-            const gSnap = await getDocs(collection(db, legacyTopCollection)).catch(() => null);
-            if (gSnap && !gSnap.empty) {
-              gSnap.docs.forEach(d => {
-                const item = { ...d.data(), id: d.id } as T;
-                if (!map.has(item.id) && (item.restaurantId === activeRestroId || !item.restaurantId)) {
-                  map.set(item.id, item);
-                }
-              });
-            }
-          }
-          return Array.from(map.values());
-        };
+        // Sales, Expenses, Customers, Suppliers (Immediate Dashboard KPI Hydration!)
+        const { sortedSales, healedSalesToPersist } = reconcileSyncedSalesInvoices(loadedSales);
+        salesRef.current = sortedSales;
+        setSales(sortedSales);
 
+        if (healedSalesToPersist.length > 0 && db && activeRestroId && activeRestroId !== 'restro_guest') {
+          chunkArray(healedSalesToPersist, 450).forEach(group => {
+            const batch = writeBatch(db);
+            group.forEach(s => {
+              batch.set(
+                doc(db, 'restaurants', activeRestroId, 'sales', s.id),
+                sanitizeForFirestore({
+                  paidAmount: s.paidAmount,
+                  dueAmount: s.dueAmount,
+                  paymentStatus: s.paymentStatus
+                }),
+                { merge: true }
+              );
+            });
+            batch.commit().catch(() => {});
+          });
+        }
+
+        setExpenses([...loadedExpenses].sort((a, b) => (b.createdAt || b.date || 0) - (a.createdAt || a.date || 0)));
+        const finalCustomers = loadedCustomers.some(c => c.id === DEFAULT_WALKIN_CUSTOMER.id)
+          ? loadedCustomers
+          : [DEFAULT_WALKIN_CUSTOMER, ...loadedCustomers];
+        setCustomers(finalCustomers);
+        setSuppliers(loadedSuppliers);
+
+        // 2. Apply Secondary Wave (Already running in parallel since t=0!)
         const [
-          loadedSales,
+          loadedRecipes,
           loadedPurchases,
-          loadedCustomers,
-          loadedSuppliers,
-          loadedExpenses,
           loadedReturns,
           loadedMovements,
           loadedAdjustments,
           loadedTransfers,
           loadedQuotations,
           loadedWaste,
-          loadedRecipes,
           loadedAttendance,
           loadedAudits
-        ] = await Promise.all([
-          loadScopedCollection<SaleInvoice>('sales', 'sales'),
-          loadScopedCollection<PurchaseInvoice>('purchases', 'purchases'),
-          loadScopedCollection<Customer>('customers', 'customers'),
-          loadScopedCollection<Supplier>('suppliers', 'suppliers'),
-          loadScopedCollection<ExpenseRecord>('expenses', 'expenses'),
-          loadScopedCollection<SalesReturn>('sales_returns', 'sales_returns'),
-          loadScopedCollection<StockMovement>('stock_movements'),
-          loadScopedCollection<StockAdjustment>('stock_adjustments'),
-          loadScopedCollection<StockTransfer>('stock_transfers'),
-          loadScopedCollection<Quotation>('quotations'),
-          loadScopedCollection<FoodWasteRecord>('food_waste'),
-          loadScopedCollection<KitchenMasterRecipe>('master_recipes'),
-          loadScopedCollection<AttendanceRecord>('attendance'),
-          loadScopedCollection<StaffAuditLog>('staff_audit_logs')
-        ]);
+        ] = await secondaryPromise;
 
         if (activeTenantRef.current !== activeRestroId) {
           setIsSyncing(false);
           return { success: true, message: 'Tenant changed during sync.' };
         }
 
-        const healedSalesToPersist: SaleInvoice[] = [];
-        const normalizedSales = loadedSales.map(raw => {
-          const norm = normalizeSaleInvoicePayment(raw);
-          if (
-            norm.paymentStatus !== raw.paymentStatus ||
-            norm.dueAmount !== raw.dueAmount ||
-            norm.paidAmount !== raw.paidAmount
-          ) {
-            healedSalesToPersist.push(norm);
-          }
-          return norm;
-        });
-        const sortedSales = normalizedSales.sort((a, b) => (b.createdAt || b.date || 0) - (a.createdAt || a.date || 0));
-        salesRef.current = sortedSales;
-        setSales(sortedSales);
-        localStorage.setItem('quickims_sales', JSON.stringify(sortedSales));
-
-        // Silently repair any stale invoice status/due fields in Firestore (e.g. paidAmount >= grandTotal with status 'unpaid')
-        if (healedSalesToPersist.length > 0 && db && activeRestroId && activeRestroId !== 'restro_guest') {
-          healedSalesToPersist.forEach(s => {
-            setDoc(
-              doc(db, 'restaurants', activeRestroId, 'sales', s.id),
-              sanitizeForFirestore({
-                paidAmount: s.paidAmount,
-                dueAmount: s.dueAmount,
-                paymentStatus: s.paymentStatus
-              }),
-              { merge: true }
-            ).catch(() => {});
-          });
-        }
-
-        const sortedPurchases = loadedPurchases.sort((a, b) => (b.createdAt || b.date || 0) - (a.createdAt || a.date || 0));
-        setPurchases(sortedPurchases);
-        localStorage.setItem('quickims_purchases', JSON.stringify(sortedPurchases));
-
-        const finalCustomers = loadedCustomers.some(c => c.id === DEFAULT_WALKIN_CUSTOMER.id)
-          ? loadedCustomers
-          : [DEFAULT_WALKIN_CUSTOMER, ...loadedCustomers];
-        setCustomers(finalCustomers);
-        localStorage.setItem('quickims_customers', JSON.stringify(finalCustomers));
-
-        setSuppliers(loadedSuppliers);
-        localStorage.setItem('quickims_suppliers', JSON.stringify(loadedSuppliers));
-
-        setExpenses(loadedExpenses.sort((a, b) => (b.createdAt || b.date || 0) - (a.createdAt || a.date || 0)));
-        localStorage.setItem('quickims_expenses', JSON.stringify(loadedExpenses));
-
-        setSalesReturns(loadedReturns.sort((a, b) => (b.createdAt || b.date || 0) - (a.createdAt || a.date || 0)));
-        localStorage.setItem('quickims_returns', JSON.stringify(loadedReturns));
-
-        setStockMovements(loadedMovements.sort((a, b) => (b.date || 0) - (a.date || 0)));
-        localStorage.setItem('quickims_movements', JSON.stringify(loadedMovements));
-
-        setStockAdjustments(loadedAdjustments.sort((a, b) => (b.createdAt || b.date || 0) - (a.createdAt || a.date || 0)));
-        localStorage.setItem('quickims_adjustments', JSON.stringify(loadedAdjustments));
-
-        setStockTransfers(loadedTransfers.sort((a, b) => (b.createdAt || b.date || 0) - (a.createdAt || a.date || 0)));
-        localStorage.setItem('quickims_transfers', JSON.stringify(loadedTransfers));
-
-        setQuotations(loadedQuotations.sort((a, b) => (b.createdAt || b.date || 0) - (a.createdAt || a.date || 0)));
-        localStorage.setItem('quickims_quotations', JSON.stringify(loadedQuotations));
-
-        setFoodWasteRecords(loadedWaste.sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0)));
-        localStorage.setItem('quickims_food_waste', JSON.stringify(loadedWaste));
-
-        const sortedMasterRecipes = loadedRecipes.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+        const sortedMasterRecipes = [...loadedRecipes].sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
         masterRecipesRef.current = sortedMasterRecipes;
         setMasterRecipes(sortedMasterRecipes);
-        localStorage.setItem('quickims_master_recipes', JSON.stringify(sortedMasterRecipes));
 
-        setAttendanceRecords(loadedAttendance.sort((a, b) => (b.clockInTime || 0) - (a.clockInTime || 0)));
-        localStorage.setItem('quickims_attendance', JSON.stringify(loadedAttendance));
+        setPurchases([...loadedPurchases].sort((a, b) => (b.createdAt || b.date || 0) - (a.createdAt || a.date || 0)));
+        setSalesReturns([...loadedReturns].sort((a, b) => (b.createdAt || b.date || 0) - (a.createdAt || a.date || 0)));
+        setStockMovements([...loadedMovements].sort((a, b) => (b.date || 0) - (a.date || 0)));
+        setStockAdjustments([...loadedAdjustments].sort((a, b) => (b.createdAt || b.date || 0) - (a.createdAt || a.date || 0)));
+        setStockTransfers([...loadedTransfers].sort((a, b) => (b.createdAt || b.date || 0) - (a.createdAt || a.date || 0)));
+        setQuotations([...loadedQuotations].sort((a, b) => (b.createdAt || b.date || 0) - (a.createdAt || a.date || 0)));
+        setFoodWasteRecords([...loadedWaste].sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0)));
+        setAttendanceRecords([...loadedAttendance].sort((a, b) => (b.clockInTime || 0) - (a.clockInTime || 0)));
 
         const nowMs = Date.now();
         const recentLocalAudits = staffAuditLogsRef.current.filter(
@@ -3687,23 +3328,19 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         const mergedAudits = mergeAndSortAuditLogs(loadedAudits, recentLocalAudits, 500);
         staffAuditLogsRef.current = mergedAudits;
         setStaffAuditLogs(mergedAudits);
-        localStorage.setItem('quickims_staff_audit_logs', JSON.stringify(mergedAudits));
-      } catch (opsErr) {
-        console.warn('Sync operational ledgers warning:', opsErr);
-      }
 
-      setLastCloudSyncTimestamp(Date.now());
-      lastSyncThrottleRef.current = { tenantId: activeRestroId, timestamp: Date.now() };
-      setIsSyncing(false);
-      return { success: true, message: 'All restaurant data successfully synchronized with cloud.' };
-    } catch (err: any) {
-      setIsSyncing(false);
-      return { success: false, message: err?.message || 'Sync failed.' };
-    } finally {
-      if (syncInFlightRef.current?.tenantId === activeRestroId) {
-        syncInFlightRef.current = null;
+        setLastCloudSyncTimestamp(Date.now());
+        lastSyncThrottleRef.current = { tenantId: activeRestroId, timestamp: Date.now() };
+        setIsSyncing(false);
+        return { success: true, message: 'All restaurant data successfully synchronized with cloud.' };
+      } catch (err: any) {
+        setIsSyncing(false);
+        return { success: false, message: err?.message || 'Sync failed.' };
+      } finally {
+        if (syncInFlightRef.current?.tenantId === activeRestroId) {
+          syncInFlightRef.current = null;
+        }
       }
-    }
     })();
 
     syncInFlightRef.current = { tenantId: activeRestroId, promise: syncPromise };
@@ -5951,22 +5588,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   // Restaurant Handlers (Floors, Sections, Tables & Service)
-  useEffect(() => {
-    localStorage.setItem('quickims_floors', JSON.stringify(floors));
-  }, [floors]);
-
-  useEffect(() => {
-    localStorage.setItem('quickims_sections', JSON.stringify(sections));
-  }, [sections]);
-
-  useEffect(() => {
-    localStorage.setItem('quickims_tables', JSON.stringify(diningTables));
-    localStorage.setItem('restro_tables', JSON.stringify(diningTables));
-  }, [diningTables]);
-
-  useEffect(() => {
-    localStorage.setItem('restro_kots', JSON.stringify(kitchenTickets));
-  }, [kitchenTickets]);
+  // (LocalStorage persistence is handled cleanly via useDeferredStorageSync hooks above.)
 
   const persistFloorPlan = async (
     targetFloors: RestaurantFloor[] = floors,
@@ -10000,10 +9622,14 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     );
   };
 
-  // Active notifications count (only count stock-tracked items for low stock + overdue payments)
-  const lowStockCount = products.filter(p => p && p.status !== 'discontinued' && (p.itemType === 'raw_ingredient' || p.trackStock === true) && (p.currentStock ?? 0) <= (p.reorderLevel ?? 0)).length;
-  const overdueCount = customers.filter(c => c.currentBalance > 0 && c.creditLimit > 0 && c.currentBalance > c.creditLimit * 0.8).length;
-  const activeNotificationsCount = lowStockCount + overdueCount;
+  // Active notifications count (memoized to avoid re-scanning arrays on unrelated state updates)
+  const activeNotificationsCount = useMemo(() => {
+    const safeProducts = Array.isArray(products) ? products : [];
+    const safeCustomers = Array.isArray(customers) ? customers : [];
+    const lowStockCount = safeProducts.filter(p => p && p.status !== 'discontinued' && (p.itemType === 'raw_ingredient' || p.trackStock === true) && (p.currentStock ?? 0) <= (p.reorderLevel ?? 0)).length;
+    const overdueCount = safeCustomers.filter(c => c && (c.currentBalance ?? 0) > 0 && (c.creditLimit ?? 0) > 0 && (c.currentBalance ?? 0) > (c.creditLimit ?? 0) * 0.8).length;
+    return lowStockCount + overdueCount;
+  }, [products, customers]);
 
   return (
     <AppContext.Provider

@@ -626,6 +626,7 @@ export interface RecipeIngredient {
   trackStock?: boolean;
   uomMissing?: boolean; // Explicit flag when UOM is blank/unassigned (never silently guessed)
   warningNote?: string; // Human-readable warning shown in UI
+  dismissedCostPerUnit?: number; // Latest pantry/prep unit cost acknowledged when user chooses Keep Current
 }
 
 export interface MenuItemModifier {

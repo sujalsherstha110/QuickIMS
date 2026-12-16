@@ -354,16 +354,42 @@ const buildCostLookupMaps = (
   return { stockById, stockByName, subById, subByName };
 };
 
+export interface IngredientCostChange {
+  ingredientName: string;
+  quantityRequired: number;
+  unit: string;
+  oldCostPerUnit: number;
+  newCostPerUnit: number;
+  oldTotalCost: number;
+  newTotalCost: number;
+  sourceType: 'stock' | 'sub_recipe';
+  portionLabel?: string;
+}
+
+export interface RecipeCostReviewSummary {
+  changes: IngredientCostChange[];
+  currentRecipeCost: number;
+  proposedRecipeCost: number;
+  costChangePercent: number;
+  exceedsThreshold: boolean;
+}
+
+export type CostLookupMaps = ReturnType<typeof buildCostLookupMaps>;
+
+export { buildCostLookupMaps };
+
+const stripDismissedCost = (ing: RecipeIngredient): RecipeIngredient => {
+  if (ing.dismissedCostPerUnit === undefined) return ing;
+  const { dismissedCostPerUnit: _ignored, ...rest } = ing;
+  return rest;
+};
+
 export const recalculateRecipeIngredientsCost = (
   ingredients: RecipeIngredient[],
-  lookups: {
-    stockById: Map<string, CostLookupStock>;
-    stockByName: Map<string, CostLookupStock>;
-    subById: Map<string, KitchenMasterRecipe>;
-    subByName: Map<string, KitchenMasterRecipe>;
-  }
+  lookups: CostLookupMaps
 ): RecipeIngredient[] => {
-  return (ingredients || []).map(ing => {
+  return (ingredients || []).map(rawIng => {
+    const ing = stripDismissedCost(rawIng);
     const qty = Number(ing.quantityRequired || 0);
     const unitNorm = normalizeUnitSymbol(ing.unit);
 
@@ -451,6 +477,167 @@ export const recalculateRecipeIngredientsCost = (
       costPerUnit: nextCostPerUnit,
       totalCost: Number((qty * nextCostPerUnit).toFixed(2))
     };
+  });
+};
+
+const resolveIngredientLatestUnitCost = (
+  ing: RecipeIngredient,
+  lookups: CostLookupMaps
+): { newCostPerUnit: number; sourceType: 'stock' | 'sub_recipe' } | null => {
+  const unitNorm = normalizeUnitSymbol(ing.unit);
+  if (ing.uomMissing || !unitNorm) return null;
+
+  const subMatch =
+    (ing.ingredientId ? lookups.subById.get(ing.ingredientId) : undefined) ||
+    (ing.ingredientType === 'sub_recipe'
+      ? lookups.subByName.get(normRecipeLookupKey(ing.ingredientName))
+      : undefined);
+
+  if (ing.ingredientType === 'sub_recipe' || subMatch) {
+    if (!subMatch) return null;
+    const yieldUnitNorm = normalizeUnitSymbol(subMatch.yieldUnit) || subMatch.yieldUnit;
+    const yieldQty = Number(subMatch.yieldQuantity || 0);
+    const subCostPerYield =
+      Number(subMatch.costPerYieldUnit || 0) > 0
+        ? Number(subMatch.costPerYieldUnit)
+        : yieldQty > 0
+        ? Number(subMatch.totalCost || 0) / yieldQty
+        : 0;
+    if (subCostPerYield <= 0 || !yieldUnitNorm || getUnitConversionFactor(unitNorm, yieldUnitNorm) === null) {
+      return null;
+    }
+    const nextCostPerUnit = computeRecipeUnitCostFromStock(subCostPerYield, yieldUnitNorm, unitNorm);
+    return nextCostPerUnit > 0 ? { newCostPerUnit: nextCostPerUnit, sourceType: 'sub_recipe' } : null;
+  }
+
+  const stockMatch =
+    (ing.ingredientId ? lookups.stockById.get(ing.ingredientId) : undefined) ||
+    lookups.stockByName.get(normRecipeLookupKey(ing.ingredientName));
+  if (!stockMatch || Number(stockMatch.costPrice || 0) <= 0) return null;
+
+  const stockUnitNorm = normalizeUnitSymbol(stockMatch.unit) || stockMatch.unit;
+  if (stockUnitNorm && getUnitConversionFactor(unitNorm, stockUnitNorm) === null) {
+    return null;
+  }
+  const nextCostPerUnit = computeRecipeUnitCostFromStock(stockMatch.costPrice, stockUnitNorm, unitNorm);
+  return nextCostPerUnit > 0 ? { newCostPerUnit: nextCostPerUnit, sourceType: 'stock' } : null;
+};
+
+const isActiveCostDiff = (ing: RecipeIngredient, resolvedCostPerUnit: number): boolean => {
+  const qty = Number(ing.quantityRequired || 0);
+  const oldTotal = Number(Number(ing.totalCost || 0).toFixed(2));
+  const newTotal = Number((qty * resolvedCostPerUnit).toFixed(2));
+  const oldUnit = Number(ing.costPerUnit || 0);
+
+  if (Math.abs(newTotal - oldTotal) < 0.01 && Math.abs(resolvedCostPerUnit - oldUnit) < 0.001) {
+    return false;
+  }
+  if (
+    ing.dismissedCostPerUnit !== undefined &&
+    Math.abs(Number(ing.dismissedCostPerUnit) - resolvedCostPerUnit) < 0.0001
+  ) {
+    return false;
+  }
+  return true;
+};
+
+export const detectRecipeCostChanges = (params: {
+  ingredients: RecipeIngredient[];
+  portionRecipes?: Array<{ portionName: string; ingredients: RecipeIngredient[] }>;
+  lookups: CostLookupMaps;
+}): RecipeCostReviewSummary => {
+  const changes: IngredientCostChange[] = [];
+  let currentRecipeCost = 0;
+  let proposedRecipeCost = 0;
+
+  (params.ingredients || []).forEach(ing => {
+    const qty = Number(ing.quantityRequired || 0);
+    const oldTotal = Number(Number(ing.totalCost || 0).toFixed(2));
+    currentRecipeCost += oldTotal;
+
+    const resolved = resolveIngredientLatestUnitCost(ing, params.lookups);
+    if (resolved && isActiveCostDiff(ing, resolved.newCostPerUnit)) {
+      const newTotal = Number((qty * resolved.newCostPerUnit).toFixed(2));
+      proposedRecipeCost += newTotal;
+      changes.push({
+        ingredientName: ing.ingredientName,
+        quantityRequired: qty,
+        unit: normalizeUnitSymbol(ing.unit) || ing.unit,
+        oldCostPerUnit: Number(ing.costPerUnit || 0),
+        newCostPerUnit: resolved.newCostPerUnit,
+        oldTotalCost: oldTotal,
+        newTotalCost: newTotal,
+        sourceType: resolved.sourceType
+      });
+    } else {
+      proposedRecipeCost += oldTotal;
+    }
+  });
+
+  (params.portionRecipes || []).forEach(pr => {
+    (pr.ingredients || []).forEach(ing => {
+      const qty = Number(ing.quantityRequired || 0);
+      const oldTotal = Number(Number(ing.totalCost || 0).toFixed(2));
+      const resolved = resolveIngredientLatestUnitCost(ing, params.lookups);
+      if (resolved && isActiveCostDiff(ing, resolved.newCostPerUnit)) {
+        const newTotal = Number((qty * resolved.newCostPerUnit).toFixed(2));
+        changes.push({
+          ingredientName: ing.ingredientName,
+          quantityRequired: qty,
+          unit: normalizeUnitSymbol(ing.unit) || ing.unit,
+          oldCostPerUnit: Number(ing.costPerUnit || 0),
+          newCostPerUnit: resolved.newCostPerUnit,
+          oldTotalCost: oldTotal,
+          newTotalCost: newTotal,
+          sourceType: resolved.sourceType,
+          portionLabel: pr.portionName
+        });
+      }
+    });
+  });
+
+  const roundedCurrent = Number(currentRecipeCost.toFixed(2));
+  const roundedProposed = Number(proposedRecipeCost.toFixed(2));
+
+  let rawPct = 0;
+  if (changes.length > 0) {
+    if (roundedCurrent > 0 && Math.abs(roundedProposed - roundedCurrent) >= 0.01) {
+      rawPct = ((roundedProposed - roundedCurrent) / roundedCurrent) * 100;
+    } else {
+      const oldChangesSum = changes.reduce((s, c) => s + Number(c.oldTotalCost || 0), 0);
+      const newChangesSum = changes.reduce((s, c) => s + Number(c.newTotalCost || 0), 0);
+      if (oldChangesSum > 0) {
+        rawPct = ((newChangesSum - oldChangesSum) / oldChangesSum) * 100;
+      } else if (newChangesSum > 0) {
+        rawPct = 100;
+      }
+    }
+  }
+  const costChangePercent = Number(rawPct.toFixed(1));
+  const exceedsThreshold = Math.abs(costChangePercent) >= 5;
+
+  return {
+    changes,
+    currentRecipeCost: roundedCurrent,
+    proposedRecipeCost: roundedProposed,
+    costChangePercent,
+    exceedsThreshold
+  };
+};
+
+export const dismissIngredientsCostChanges = (
+  ingredients: RecipeIngredient[],
+  lookups: CostLookupMaps
+): RecipeIngredient[] => {
+  return (ingredients || []).map(ing => {
+    const resolved = resolveIngredientLatestUnitCost(ing, lookups);
+    if (resolved && isActiveCostDiff(ing, resolved.newCostPerUnit)) {
+      return {
+        ...ing,
+        dismissedCostPerUnit: resolved.newCostPerUnit
+      };
+    }
+    return ing;
   });
 };
 

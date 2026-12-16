@@ -1,10 +1,11 @@
 import React, { useState, useMemo, useRef, useEffect } from 'react';
 import { 
-  ChefHat, Plus, Edit2, Search, ArrowRight, 
+  ChefHat, Plus, Edit2, Search, 
   Trash2, Scale, AlertTriangle, CheckCircle2, 
   X, BookOpen, Calculator, Copy,
   ChevronDown, Check, Layers, SlidersHorizontal,
-  RefreshCw, Percent, Download, CheckSquare, Upload
+  RefreshCw, Percent, Download, CheckSquare, Upload,
+  LayoutGrid, Table2
 } from 'lucide-react';
 import { useApp } from '../../context/AppContext';
 import { KitchenMasterRecipe, Product, RecipeIngredient, StockItem } from '../../types';
@@ -12,9 +13,12 @@ import { formatNPR } from '../../utils/nepalFormatters';
 import { BulkDataSyncModal } from '../common/BulkDataSyncModal';
 import { downloadRecipesFile } from '../../utils/bulkDataSync';
 import {
+  buildCostLookupMaps,
   calculateSuggestedMenuPrice,
   computeRecipeUnitCostFromStock,
   computeStockUnitCostFromRecipeLine,
+  detectRecipeCostChanges,
+  dismissIngredientsCostChanges,
   getCompatibleRecipeUnits,
   getUnitConversionFactor,
   normalizeUnitSymbol,
@@ -49,6 +53,14 @@ type MappingStatusFilter = 'all' | 'mapped' | 'unmapped' | 'needs_review';
 
 const normalizeIngredientKey = (name?: string | null): string =>
   String(name || '').trim().toLowerCase().replace(/\s+/g, ' ');
+
+const formatPriceUpdateNPR = (amount: number): string => {
+  const safe = Number(amount || 0);
+  if (!Number.isFinite(safe)) return formatNPR(0, false);
+  const rounded = Number(safe.toFixed(2));
+  const normalized = Object.is(rounded, -0) ? 0 : rounded;
+  return formatNPR(normalized, !Number.isInteger(normalized));
+};
 
 interface IngredientComboboxProps {
   value: string;
@@ -243,6 +255,22 @@ export const RecipesView: React.FC = () => {
   const filterContainerRef = useRef<HTMLDivElement>(null);
   const [viewTab, setViewTab] = useState<RecipeViewTab>('all');
   const [mappingStatusFilter, setMappingStatusFilter] = useState<MappingStatusFilter>('all');
+  const [layoutMode, setLayoutMode] = useState<'cards' | 'table'>(() => {
+    try {
+      const saved = localStorage.getItem('kitchen_recipes_layout_mode');
+      return saved === 'table' ? 'table' : 'cards';
+    } catch {
+      return 'cards';
+    }
+  });
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('kitchen_recipes_layout_mode', layoutMode);
+    } catch {
+      // ignore storage failure
+    }
+  }, [layoutMode]);
 
   // Bulk Action & Selection Mode State
   const [isSelectionMode, setIsSelectionMode] = useState(false);
@@ -252,6 +280,32 @@ export const RecipesView: React.FC = () => {
   const [bulkTargetFcInput, setBulkTargetFcInput] = useState<string>('32');
   const [isBulkApplying, setIsBulkApplying] = useState(false);
   const [bulkFeedback, setBulkFeedback] = useState<{ type: 'success' | 'info' | 'error'; message: string } | null>(null);
+  const [expandedCostReviewIds, setExpandedCostReviewIds] = useState<Set<string>>(new Set());
+  const [expandedIngredientsIds, setExpandedIngredientsIds] = useState<Set<string>>(new Set());
+
+  const toggleCostReviewExpanded = (reviewKey: string) => {
+    setExpandedCostReviewIds(prev => {
+      const next = new Set(prev);
+      if (next.has(reviewKey)) {
+        next.delete(reviewKey);
+      } else {
+        next.add(reviewKey);
+      }
+      return next;
+    });
+  };
+
+  const toggleIngredientsExpanded = (cardKey: string) => {
+    setExpandedIngredientsIds(prev => {
+      const next = new Set(prev);
+      if (next.has(cardKey)) {
+        next.delete(cardKey);
+      } else {
+        next.add(cardKey);
+      }
+      return next;
+    });
+  };
 
   useEffect(() => {
     const handleClickOutside = (e: MouseEvent) => {
@@ -451,6 +505,26 @@ export const RecipesView: React.FC = () => {
     });
   }, [menuItems, searchTerm, categoryFilter, departmentFilter, viewTab, rootDepartments, categoryToDepartment]);
 
+  const costLookups = useMemo(() => {
+    const rawProductStocks = (products || []).filter(
+      p => p.itemType === 'raw_ingredient' || (!p.itemType && String(p.category || '').toLowerCase().includes('raw'))
+    );
+    return buildCostLookupMaps(stockItems || [], rawProductStocks, masterRecipes || []);
+  }, [stockItems, products, masterRecipes]);
+
+  const getSubRecipeCostReview = (sub: KitchenMasterRecipe) =>
+    detectRecipeCostChanges({
+      ingredients: sub.ingredients || [],
+      lookups: costLookups
+    });
+
+  const getDishCostReview = (dish: Product) =>
+    detectRecipeCostChanges({
+      ingredients: dish.recipeIngredients || [],
+      portionRecipes: dish.portionRecipes,
+      lookups: costLookups
+    });
+
   const mappingStatusCounts = useMemo(() => {
     let mapped = 0;
     let unmapped = 0;
@@ -458,18 +532,22 @@ export const RecipesView: React.FC = () => {
 
     baseSubRecipes.forEach(sr => {
       const hasWarns = getSubRecipeWarnings(sr).length > 0;
+      const hasCostUpdates = getSubRecipeCostReview(sr).changes.length > 0;
+      const hasReview = hasWarns || hasCostUpdates;
       const hasIngredients = (sr.ingredients || []).length > 0;
-      if (hasWarns) needsReview += 1;
+      if (hasReview) needsReview += 1;
       if (!hasIngredients) unmapped += 1;
-      else if (!hasWarns) mapped += 1;
+      else if (!hasReview) mapped += 1;
     });
 
     baseMenuItems.forEach(item => {
       const hasWarns = getDishWarnings(item).length > 0;
+      const hasCostUpdates = getDishCostReview(item).changes.length > 0;
+      const hasReview = hasWarns || hasCostUpdates;
       const hasIngredients = hasDishMappedIngredients(item);
-      if (hasWarns) needsReview += 1;
+      if (hasReview) needsReview += 1;
       if (!hasIngredients) unmapped += 1;
-      else if (!hasWarns) mapped += 1;
+      else if (!hasReview) mapped += 1;
     });
 
     return {
@@ -478,16 +556,18 @@ export const RecipesView: React.FC = () => {
       unmapped,
       needsReview
     };
-  }, [baseSubRecipes, baseMenuItems, masterRecipesById]);
+  }, [baseSubRecipes, baseMenuItems, masterRecipesById, costLookups]);
 
   const filteredSubRecipes = useMemo(() => {
     const list = baseSubRecipes.filter(sr => {
       if (mappingStatusFilter === 'all') return true;
       const hasWarns = getSubRecipeWarnings(sr).length > 0;
+      const hasCostUpdates = getSubRecipeCostReview(sr).changes.length > 0;
+      const hasReview = hasWarns || hasCostUpdates;
       const hasIngredients = (sr.ingredients || []).length > 0;
-      if (mappingStatusFilter === 'mapped') return hasIngredients && !hasWarns;
+      if (mappingStatusFilter === 'mapped') return hasIngredients && !hasReview;
       if (mappingStatusFilter === 'unmapped') return !hasIngredients;
-      return hasWarns;
+      return hasReview;
     });
 
     if (sortBy === 'name_asc') {
@@ -500,16 +580,18 @@ export const RecipesView: React.FC = () => {
       return [...list].sort((a, b) => Number(b.totalCost || 0) - Number(a.totalCost || 0));
     }
     return list;
-  }, [baseSubRecipes, mappingStatusFilter, sortBy, masterRecipesById]);
+  }, [baseSubRecipes, mappingStatusFilter, sortBy, masterRecipesById, costLookups]);
 
   const filteredMenuItems = useMemo(() => {
     const list = baseMenuItems.filter(item => {
       if (mappingStatusFilter === 'all') return true;
       const hasWarns = getDishWarnings(item).length > 0;
+      const hasCostUpdates = getDishCostReview(item).changes.length > 0;
+      const hasReview = hasWarns || hasCostUpdates;
       const hasIngredients = hasDishMappedIngredients(item);
-      if (mappingStatusFilter === 'mapped') return hasIngredients && !hasWarns;
+      if (mappingStatusFilter === 'mapped') return hasIngredients && !hasReview;
       if (mappingStatusFilter === 'unmapped') return !hasIngredients;
-      return hasWarns;
+      return hasReview;
     });
 
     const getCost = (d: Product) => (d.recipeIngredients || []).reduce((s, i) => s + Number(i.totalCost || 0), 0);
@@ -538,7 +620,96 @@ export const RecipesView: React.FC = () => {
       return [...list].sort((a, b) => getCost(b) - getCost(a));
     }
     return list;
-  }, [baseMenuItems, mappingStatusFilter, sortBy, masterRecipesById]);
+  }, [baseMenuItems, mappingStatusFilter, sortBy, masterRecipesById, costLookups]);
+
+  const handleAcceptDishCostChange = async (dish: Product) => {
+    try {
+      const { dishUpdates } = recalculateBatchRecipeCosts({
+        selectedDishes: [dish],
+        selectedSubRecipes: [],
+        stockItems: stockItems || [],
+        allProducts: products || [],
+        allMasterRecipes: masterRecipes || []
+      });
+      if (dishUpdates.length > 0) {
+        await updateProduct(dish.id, dishUpdates[0].updates);
+        setBulkFeedback({
+          type: 'success',
+          message: `Updated recipe costs for ${dish.name} from latest pantry prices.`
+        });
+      }
+    } catch {
+      setBulkFeedback({
+        type: 'error',
+        message: `Could not update costs for ${dish.name}.`
+      });
+    }
+  };
+
+  const handleDismissDishCostChange = async (dish: Product) => {
+    try {
+      const nextIngredients = dismissIngredientsCostChanges(dish.recipeIngredients || [], costLookups);
+      const nextPortions = dish.portionRecipes
+        ? dish.portionRecipes.map(pr => ({
+            ...pr,
+            ingredients: dismissIngredientsCostChanges(pr.ingredients || [], costLookups)
+          }))
+        : undefined;
+      await updateProduct(dish.id, {
+        recipeIngredients: nextIngredients,
+        ...(nextPortions ? { portionRecipes: nextPortions } : {})
+      });
+      setBulkFeedback({
+        type: 'info',
+        message: `Kept current recipe cost for ${dish.name}.`
+      });
+    } catch {
+      setBulkFeedback({
+        type: 'error',
+        message: `Could not dismiss price update for ${dish.name}.`
+      });
+    }
+  };
+
+  const handleAcceptSubRecipeCostChange = async (sub: KitchenMasterRecipe) => {
+    try {
+      const { subRecipeUpdates } = recalculateBatchRecipeCosts({
+        selectedDishes: [],
+        selectedSubRecipes: [sub],
+        stockItems: stockItems || [],
+        allProducts: products || [],
+        allMasterRecipes: masterRecipes || []
+      });
+      if (subRecipeUpdates.length > 0) {
+        await updateMasterRecipe(sub.id, subRecipeUpdates[0].updates);
+        setBulkFeedback({
+          type: 'success',
+          message: `Updated prep batch cost for ${sub.name}.`
+        });
+      }
+    } catch {
+      setBulkFeedback({
+        type: 'error',
+        message: `Could not update prep batch cost for ${sub.name}.`
+      });
+    }
+  };
+
+  const handleDismissSubRecipeCostChange = async (sub: KitchenMasterRecipe) => {
+    try {
+      const nextIngredients = dismissIngredientsCostChanges(sub.ingredients || [], costLookups);
+      await updateMasterRecipe(sub.id, { ingredients: nextIngredients });
+      setBulkFeedback({
+        type: 'info',
+        message: `Kept current prep batch cost for ${sub.name}.`
+      });
+    } catch {
+      setBulkFeedback({
+        type: 'error',
+        message: `Could not dismiss price update for ${sub.name}.`
+      });
+    }
+  };
 
   const selectedDishesList = useMemo(
     () => menuItems.filter(d => selectedDishIds.has(d.id)),
@@ -1382,15 +1553,52 @@ export const RecipesView: React.FC = () => {
       {/* Filter Bar + Type Tabs */}
       <div className="bg-white dark:bg-slate-900 p-3.5 rounded-xl border border-slate-200 dark:border-slate-800 space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-3">
-          <div className="relative flex-1 min-w-[200px]">
-            <Search className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" />
-            <input
-              type="text"
-              placeholder="Search dish, prep recipe, or ingredient..."
-              value={searchTerm}
-              onChange={(e) => setSearchTerm(e.target.value)}
-              className="w-full pl-9 pr-3 py-1.5 text-xs rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 focus:outline-none focus:ring-1 focus:ring-blue-500"
-            />
+          <div className="flex items-center gap-2 flex-1 min-w-[240px]">
+            <div
+              role="group"
+              aria-label="View layout"
+              className="inline-flex items-center p-0.5 rounded-lg bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 shrink-0"
+            >
+              <button
+                type="button"
+                onClick={() => setLayoutMode('cards')}
+                title="Card View"
+                aria-label="Card View"
+                aria-pressed={layoutMode === 'cards'}
+                className={`inline-flex items-center justify-center p-1.5 rounded-md transition-colors cursor-pointer ${
+                  layoutMode === 'cards'
+                    ? 'bg-white dark:bg-slate-900 text-blue-600 dark:text-blue-400 shadow-2xs'
+                    : 'text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200'
+                }`}
+              >
+                <LayoutGrid className="w-3.5 h-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={() => setLayoutMode('table')}
+                title="Table View"
+                aria-label="Table View"
+                aria-pressed={layoutMode === 'table'}
+                className={`inline-flex items-center justify-center p-1.5 rounded-md transition-colors cursor-pointer ${
+                  layoutMode === 'table'
+                    ? 'bg-white dark:bg-slate-900 text-blue-600 dark:text-blue-400 shadow-2xs'
+                    : 'text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200'
+                }`}
+              >
+                <Table2 className="w-3.5 h-3.5" />
+              </button>
+            </div>
+
+            <div className="relative flex-1 min-w-[180px]">
+              <Search className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" />
+              <input
+                type="text"
+                placeholder="Search dish, prep recipe, or ingredient..."
+                value={searchTerm}
+                onChange={(e) => setSearchTerm(e.target.value)}
+                className="w-full pl-9 pr-3 py-1.5 text-xs rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 focus:outline-none focus:ring-1 focus:ring-blue-500"
+              />
+            </div>
           </div>
 
           <div className="flex items-center gap-2 text-xs">
@@ -1617,15 +1825,31 @@ export const RecipesView: React.FC = () => {
             <span className="px-2.5 py-1 rounded-lg bg-blue-600 text-white font-bold">
               {selectedCount} Selected
             </span>
-            <button
-              type="button"
-              onClick={allVisibleSelected ? handleClearSelection : handleSelectAllVisible}
-              disabled={visibleCount === 0}
-              className="px-2.5 py-1 rounded-lg bg-white dark:bg-slate-900 border border-blue-200 dark:border-blue-800 text-blue-700 dark:text-blue-300 font-semibold hover:bg-blue-50 cursor-pointer disabled:opacity-40"
+            <label
+              className={`inline-flex items-center gap-2 px-2.5 py-1 rounded-lg border font-semibold transition-colors select-none ${
+                visibleCount === 0
+                  ? 'opacity-40 cursor-not-allowed bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-700 text-slate-400'
+                  : allVisibleSelected
+                  ? 'bg-blue-100 dark:bg-blue-900/50 border-blue-300 dark:border-blue-700 text-blue-800 dark:text-blue-200 cursor-pointer'
+                  : 'bg-white dark:bg-slate-900 border-blue-200 dark:border-blue-800 text-blue-700 dark:text-blue-300 hover:bg-blue-50 cursor-pointer'
+              }`}
             >
-              {allVisibleSelected ? 'Deselect Visible' : `Select All Visible (${visibleCount})`}
-            </button>
-            {selectedCount > 0 && (
+              <input
+                type="checkbox"
+                checked={allVisibleSelected}
+                disabled={visibleCount === 0}
+                onChange={(e) => {
+                  if (e.target.checked) {
+                    handleSelectAllVisible();
+                  } else {
+                    handleClearSelection();
+                  }
+                }}
+                className="w-3.5 h-3.5 rounded border-slate-300 text-blue-600 focus:ring-blue-500 cursor-pointer shrink-0 disabled:cursor-not-allowed"
+              />
+              <span>{allVisibleSelected ? 'Unselect All' : `Select All (${visibleCount})`}</span>
+            </label>
+            {selectedCount > 0 && !allVisibleSelected && (
               <button
                 type="button"
                 onClick={handleClearSelection}
@@ -1747,12 +1971,658 @@ export const RecipesView: React.FC = () => {
         </div>
       )}
 
+      {/* Recipes Display: Card Grid OR Table View */}
+      {(filteredSubRecipes.length > 0 || filteredMenuItems.length > 0) && layoutMode === 'table' && (
+        <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl overflow-hidden shadow-2xs">
+          <div className="overflow-x-auto">
+            <table className="w-full text-left border-collapse text-xs">
+              <thead>
+                <tr className="border-b border-slate-200 dark:border-slate-800 bg-slate-50/80 dark:bg-slate-800/60 text-3xs font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                  {isSelectionMode && (
+                    <th className="py-2.5 pl-4 pr-2 w-9">
+                      <input
+                        type="checkbox"
+                        checked={allVisibleSelected}
+                        disabled={visibleCount === 0}
+                        onChange={(e) => {
+                          if (e.target.checked) {
+                            handleSelectAllVisible();
+                          } else {
+                            handleClearSelection();
+                          }
+                        }}
+                        className="w-3.5 h-3.5 rounded border-slate-300 text-blue-600 focus:ring-blue-500 cursor-pointer"
+                        aria-label="Select all visible recipes"
+                      />
+                    </th>
+                  )}
+                  <th className="py-2.5 px-3">Recipe / Dish</th>
+                  <th className="py-2.5 px-3">Category</th>
+                  <th className="py-2.5 px-3">Ingredients</th>
+                  <th className="py-2.5 px-3 text-right">Selling / Yield</th>
+                  <th className="py-2.5 px-3 text-right">Cost</th>
+                  <th className="py-2.5 px-3 text-right">FC % / Unit</th>
+                  <th className="py-2.5 px-3">Status</th>
+                  <th className="py-2.5 px-3 text-right">Actions</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100 dark:divide-slate-800/80 tabular-nums">
+                {/* Prep / Sub-Recipe Rows */}
+                {filteredSubRecipes.map(sub => {
+                  const ingredients = sub.ingredients || [];
+                  const subWarnings = getSubRecipeWarnings(sub);
+                  const subCostReview = getSubRecipeCostReview(sub);
+                  const yieldQty = Number(sub.yieldQuantity || 1);
+                  const yieldUnit = normalizeUnitSymbol(sub.yieldUnit) || sub.yieldUnit || 'batch';
+                  const costPerUnit = yieldQty > 0 ? Number(sub.totalCost || 0) / yieldQty : Number(sub.totalCost || 0);
+                  const isSelected = selectedSubRecipeIds.has(sub.id);
+                  const rowKey = `sub:${sub.id}`;
+                  const isExpanded = expandedIngredientsIds.has(rowKey);
+                  const colSpan = isSelectionMode ? 9 : 8;
+
+                  return (
+                    <React.Fragment key={rowKey}>
+                      <tr
+                        onClick={isSelectionMode ? () => toggleSubRecipeSelection(sub.id) : undefined}
+                        className={`transition-colors ${
+                          isSelected
+                            ? 'bg-blue-50/80 dark:bg-blue-950/35'
+                            : 'hover:bg-slate-50/80 dark:hover:bg-slate-800/40'
+                        } ${isSelectionMode ? 'cursor-pointer' : ''}`}
+                      >
+                        {isSelectionMode && (
+                          <td className="py-2.5 pl-4 pr-2 align-middle">
+                            <input
+                              type="checkbox"
+                              checked={isSelected}
+                              onChange={() => toggleSubRecipeSelection(sub.id)}
+                              onClick={(e) => e.stopPropagation()}
+                              className="w-3.5 h-3.5 rounded border-slate-300 text-blue-600 focus:ring-blue-500 cursor-pointer"
+                              aria-label={`Select ${sub.name}`}
+                            />
+                          </td>
+                        )}
+                        <td className="py-2.5 px-3 align-middle">
+                          <div className="font-bold text-slate-900 dark:text-slate-100">{sub.name}</div>
+                          <div className="text-3xs text-purple-700 dark:text-purple-300 font-semibold mt-0.5">
+                            Prep / Sub-Recipe · Not on POS
+                          </div>
+                        </td>
+                        <td className="py-2.5 px-3 align-middle text-slate-600 dark:text-slate-300 whitespace-nowrap">
+                          {sub.category || 'Prep & Sub-Recipes'}
+                        </td>
+                        <td className="py-2.5 px-3 align-middle whitespace-nowrap">
+                          {ingredients.length === 0 && subWarnings.length === 0 && subCostReview.changes.length === 0 ? (
+                            <span className="text-3xs text-amber-600 dark:text-amber-400 font-semibold">0 mapped</span>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                toggleIngredientsExpanded(rowKey);
+                              }}
+                              className="inline-flex items-center gap-1 text-slate-700 dark:text-slate-200 hover:text-blue-600 dark:hover:text-blue-400 font-semibold cursor-pointer"
+                            >
+                              <span>{ingredients.length} item{ingredients.length === 1 ? '' : 's'}</span>
+                              <ChevronDown className={`w-3.5 h-3.5 transition-transform ${isExpanded ? 'rotate-180' : ''}`} />
+                            </button>
+                          )}
+                        </td>
+                        <td className="py-2.5 px-3 align-middle text-right font-mono text-slate-700 dark:text-slate-300 whitespace-nowrap">
+                          {sub.yieldMissing ? (
+                            <span className="text-amber-600 dark:text-amber-400 font-semibold">Yield missing</span>
+                          ) : (
+                            <span>{yieldQty} {yieldUnit}</span>
+                          )}
+                        </td>
+                        <td className="py-2.5 px-3 align-middle text-right font-mono whitespace-nowrap">
+                          <div className="font-bold text-slate-900 dark:text-slate-100">
+                            {formatPriceUpdateNPR(Number(sub.totalCost || 0))}
+                          </div>
+                          {subCostReview.changes.length > 0 && (
+                            <div className="text-3xs font-semibold text-blue-600 dark:text-blue-400">
+                              → {formatPriceUpdateNPR(subCostReview.proposedRecipeCost)}
+                            </div>
+                          )}
+                        </td>
+                        <td className="py-2.5 px-3 align-middle text-right font-mono text-purple-700 dark:text-purple-300 font-semibold whitespace-nowrap">
+                          {formatPriceUpdateNPR(costPerUnit)}/{yieldUnit}
+                        </td>
+                        <td className="py-2.5 px-3 align-middle whitespace-nowrap">
+                          {subCostReview.changes.length > 0 ? (
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                toggleIngredientsExpanded(rowKey);
+                              }}
+                              className={`inline-flex items-center gap-1 px-2 py-0.5 rounded font-bold text-3xs border cursor-pointer ${
+                                subCostReview.exceedsThreshold
+                                  ? 'bg-amber-100 dark:bg-amber-950/60 text-amber-800 dark:text-amber-200 border-amber-300/80 dark:border-amber-700'
+                                  : 'bg-blue-50 dark:bg-blue-950/60 text-blue-700 dark:text-blue-200 border-blue-200 dark:border-blue-800'
+                              }`}
+                            >
+                              <RefreshCw className="w-2.5 h-2.5" />
+                              <span>
+                                Price Update ({subCostReview.changes.length}) ·{' '}
+                                {subCostReview.costChangePercent > 0 ? '+' : ''}
+                                {subCostReview.costChangePercent}%
+                              </span>
+                            </button>
+                          ) : subWarnings.length > 0 ? (
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                toggleIngredientsExpanded(rowKey);
+                              }}
+                              className="inline-flex items-center gap-1 text-3xs font-semibold text-amber-700 dark:text-amber-300 hover:underline cursor-pointer"
+                            >
+                              <AlertTriangle className="w-3 h-3 shrink-0" />
+                              <span>Needs Review ({subWarnings.length})</span>
+                            </button>
+                          ) : ingredients.length === 0 ? (
+                            <span className="text-3xs font-semibold text-slate-400">Unmapped</span>
+                          ) : (
+                            <span className="inline-flex items-center gap-1 text-3xs font-semibold text-emerald-700 dark:text-emerald-400">
+                              <CheckCircle2 className="w-3 h-3 shrink-0" />
+                              <span>Mapped</span>
+                            </span>
+                          )}
+                        </td>
+                        <td className="py-2.5 px-3 align-middle text-right whitespace-nowrap">
+                          <div className="inline-flex items-center justify-end gap-1.5">
+                            {subCostReview.changes.length > 0 && canUpdateRecipes && (
+                              <>
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    void handleAcceptSubRecipeCostChange(sub);
+                                  }}
+                                  className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-blue-600 hover:bg-blue-700 text-white text-3xs font-bold cursor-pointer"
+                                  title="Accept updated cost"
+                                >
+                                  <Check className="w-3 h-3" />
+                                  <span>Accept</span>
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    void handleDismissSubRecipeCostChange(sub);
+                                  }}
+                                  className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-white dark:bg-slate-900 border border-blue-200 dark:border-blue-800 text-slate-700 dark:text-slate-200 hover:bg-blue-50 dark:hover:bg-slate-800 text-3xs font-semibold cursor-pointer"
+                                  title="Keep current cost"
+                                >
+                                  <X className="w-3 h-3" />
+                                  <span>Keep</span>
+                                </button>
+                              </>
+                            )}
+                            {canUpdateRecipes && (
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  handleOpenSubRecipeModal(sub);
+                                }}
+                                className="p-1.5 rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-purple-50 hover:text-purple-600 dark:hover:bg-slate-800 text-slate-500 cursor-pointer"
+                                title="Edit Prep Recipe"
+                              >
+                                <Edit2 className="w-3.5 h-3.5" />
+                              </button>
+                            )}
+                          </div>
+                        </td>
+                      </tr>
+
+                      {isExpanded && (
+                        <tr className="bg-slate-50/70 dark:bg-slate-950/40">
+                          <td colSpan={colSpan} className="px-4 py-3 space-y-2.5">
+                            {subWarnings.length > 0 && (
+                              <div className="p-2 rounded-lg bg-amber-50 dark:bg-amber-950/40 border border-amber-200/80 dark:border-amber-800/70 text-3xs text-amber-800 dark:text-amber-200 space-y-0.5">
+                                {subWarnings.map((w, wi) => (
+                                  <div key={wi} className="flex items-start gap-1">
+                                    <AlertTriangle className="w-3 h-3 shrink-0 mt-0.5 text-amber-600" />
+                                    <span>{w}</span>
+                                  </div>
+                                ))}
+                              </div>
+                            )}
+
+                            {subCostReview.changes.length > 0 && (
+                              <div className="p-2.5 rounded-xl bg-blue-50/90 dark:bg-blue-950/40 border border-blue-200 dark:border-blue-800/80 space-y-2 text-3xs max-w-2xl">
+                                <div className="flex items-center justify-between gap-2">
+                                  <span className="font-bold text-blue-900 dark:text-blue-200 flex items-center gap-1">
+                                    <RefreshCw className="w-3 h-3 text-blue-600 shrink-0" />
+                                    <span>Price Update ({subCostReview.changes.length})</span>
+                                  </span>
+                                  <span
+                                    className={`px-1.5 py-0.5 rounded font-bold border whitespace-nowrap ${
+                                      subCostReview.exceedsThreshold
+                                        ? 'bg-amber-100 dark:bg-amber-950/70 text-amber-800 dark:text-amber-200 border-amber-300/80 dark:border-amber-700'
+                                        : 'bg-blue-100/80 dark:bg-blue-900/50 text-blue-700 dark:text-blue-200 border-blue-200 dark:border-blue-800'
+                                    }`}
+                                  >
+                                    {subCostReview.exceedsThreshold ? '≥ 5% Shift' : '< 5% Minor'} (
+                                    {subCostReview.costChangePercent > 0 ? '+' : ''}
+                                    {subCostReview.costChangePercent}%)
+                                  </span>
+                                </div>
+                                <div className="grid grid-cols-[minmax(0,1fr)_auto_auto_auto] gap-x-2 gap-y-1 items-center tabular-nums">
+                                  <span className="font-bold text-slate-700 dark:text-slate-200 pb-1 border-b border-blue-200/70 dark:border-blue-800/60">
+                                    Batch Cost
+                                  </span>
+                                  <span className="text-right font-mono font-bold text-slate-600 dark:text-slate-300 pb-1 border-b border-blue-200/70 dark:border-blue-800/60 whitespace-nowrap">
+                                    {formatPriceUpdateNPR(subCostReview.currentRecipeCost)}
+                                  </span>
+                                  <span className="text-center text-slate-400 pb-1 border-b border-blue-200/70 dark:border-blue-800/60">→</span>
+                                  <span className="text-right font-mono font-bold text-blue-900 dark:text-blue-100 pb-1 border-b border-blue-200/70 dark:border-blue-800/60 whitespace-nowrap">
+                                    {formatPriceUpdateNPR(subCostReview.proposedRecipeCost)}
+                                  </span>
+                                  {subCostReview.changes.map((chg, ci) => {
+                                    const isUp = chg.newTotalCost > chg.oldTotalCost;
+                                    const tone = isUp ? 'text-rose-600 dark:text-rose-400' : 'text-blue-600 dark:text-blue-400';
+                                    return (
+                                      <React.Fragment key={ci}>
+                                        <span className="truncate text-slate-700 dark:text-slate-300">
+                                          {chg.ingredientName} ({chg.quantityRequired} {chg.unit})
+                                        </span>
+                                        <span className={`text-right font-mono font-semibold whitespace-nowrap ${tone}`}>
+                                          {formatPriceUpdateNPR(chg.oldTotalCost)}
+                                        </span>
+                                        <span className={`text-center ${tone}`}>→</span>
+                                        <span className={`text-right font-mono font-semibold whitespace-nowrap ${tone}`}>
+                                          {formatPriceUpdateNPR(chg.newTotalCost)}
+                                        </span>
+                                      </React.Fragment>
+                                    );
+                                  })}
+                                </div>
+                              </div>
+                            )}
+
+                            {ingredients.length > 0 && (
+                              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-1.5">
+                                {ingredients.map((ing, idx) => {
+                                  const unitMissing = Boolean(ing.uomMissing || !normalizeUnitSymbol(ing.unit));
+                                  return (
+                                    <div
+                                      key={idx}
+                                      className={`flex items-center justify-between text-2xs p-1.5 rounded-lg border ${
+                                        unitMissing
+                                          ? 'bg-amber-50/70 dark:bg-amber-950/30 border-amber-200 dark:border-amber-800'
+                                          : 'bg-white dark:bg-slate-900 border-slate-200/80 dark:border-slate-800'
+                                      }`}
+                                    >
+                                      <div className="flex items-center gap-1 min-w-0">
+                                        {ing.prepStage && (
+                                          <span className="px-1 py-0.5 rounded bg-indigo-100 dark:bg-indigo-950 text-indigo-700 dark:text-indigo-300 text-3xs font-bold uppercase shrink-0">
+                                            {ing.prepStage}
+                                          </span>
+                                        )}
+                                        <span className="text-slate-700 dark:text-slate-300 font-medium truncate">
+                                          {ing.ingredientName}
+                                        </span>
+                                      </div>
+                                      <div className="flex items-center gap-2 font-mono shrink-0">
+                                        {unitMissing ? (
+                                          <span className="text-amber-700 dark:text-amber-300 font-bold">
+                                            {ing.quantityRequired} ⚠ Missing UOM
+                                          </span>
+                                        ) : (
+                                          <span className="text-slate-500">
+                                            {ing.quantityRequired} {normalizeUnitSymbol(ing.unit) || ing.unit}
+                                          </span>
+                                        )}
+                                        <span className="font-bold text-slate-900 dark:text-slate-100">
+                                          {formatNPR(ing.totalCost)}
+                                        </span>
+                                      </div>
+                                    </div>
+                                  );
+                                })}
+                              </div>
+                            )}
+                          </td>
+                        </tr>
+                      )}
+                    </React.Fragment>
+                  );
+                })}
+
+                {/* Menu Dish Rows */}
+                {filteredMenuItems.map(dish => {
+                  const ingredients = dish.recipeIngredients || [];
+                  const dishWarnings = getDishWarnings(dish);
+                  const dishCostReview = getDishCostReview(dish);
+                  const foodCostNpr = ingredients.reduce((sum, i) => sum + Number(i.totalCost || 0), 0);
+                  const foodCostPercent = dish.retailPrice > 0 ? Math.round((foodCostNpr / dish.retailPrice) * 100) : 0;
+                  const threshold = dish.targetFoodCostPercent || 35;
+                  const isHighCost = foodCostPercent > threshold;
+                  const isSelected = selectedDishIds.has(dish.id);
+                  const rowKey = `dish:${dish.id}`;
+                  const isExpanded = expandedIngredientsIds.has(rowKey);
+                  const colSpan = isSelectionMode ? 9 : 8;
+                  const proposedFcPct =
+                    dish.retailPrice > 0
+                      ? Math.round((dishCostReview.proposedRecipeCost / dish.retailPrice) * 100)
+                      : 0;
+                  const crossesTarget =
+                    dish.retailPrice > 0 && proposedFcPct > threshold && foodCostPercent <= threshold;
+                  const isMajorShift = dishCostReview.exceedsThreshold || crossesTarget;
+
+                  return (
+                    <React.Fragment key={rowKey}>
+                      <tr
+                        onClick={isSelectionMode ? () => toggleDishSelection(dish.id) : undefined}
+                        className={`transition-colors ${
+                          isSelected
+                            ? 'bg-blue-50/80 dark:bg-blue-950/35'
+                            : 'hover:bg-slate-50/80 dark:hover:bg-slate-800/40'
+                        } ${isSelectionMode ? 'cursor-pointer' : ''}`}
+                      >
+                        {isSelectionMode && (
+                          <td className="py-2.5 pl-4 pr-2 align-middle">
+                            <input
+                              type="checkbox"
+                              checked={isSelected}
+                              onChange={() => toggleDishSelection(dish.id)}
+                              onClick={(e) => e.stopPropagation()}
+                              className="w-3.5 h-3.5 rounded border-slate-300 text-blue-600 focus:ring-blue-500 cursor-pointer"
+                              aria-label={`Select ${dish.name}`}
+                            />
+                          </td>
+                        )}
+                        <td className="py-2.5 px-3 align-middle">
+                          <div className="font-bold text-slate-900 dark:text-slate-100">{dish.name}</div>
+                          {dish.portionRecipes && dish.portionRecipes.length > 0 && (
+                            <div className="text-3xs text-indigo-600 dark:text-indigo-300 font-semibold mt-0.5">
+                              +{dish.portionRecipes.length} Portion{dish.portionRecipes.length > 1 ? 's' : ''}
+                            </div>
+                          )}
+                        </td>
+                        <td className="py-2.5 px-3 align-middle text-slate-600 dark:text-slate-300 whitespace-nowrap">
+                          {dish.category}
+                        </td>
+                        <td className="py-2.5 px-3 align-middle whitespace-nowrap">
+                          {ingredients.length === 0 && dishWarnings.length === 0 && dishCostReview.changes.length === 0 ? (
+                            <span className="text-3xs text-amber-600 dark:text-amber-400 font-semibold">0 mapped</span>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                toggleIngredientsExpanded(rowKey);
+                              }}
+                              className="inline-flex items-center gap-1 text-slate-700 dark:text-slate-200 hover:text-blue-600 dark:hover:text-blue-400 font-semibold cursor-pointer"
+                            >
+                              <span>{ingredients.length} item{ingredients.length === 1 ? '' : 's'}</span>
+                              <ChevronDown className={`w-3.5 h-3.5 transition-transform ${isExpanded ? 'rotate-180' : ''}`} />
+                            </button>
+                          )}
+                        </td>
+                        <td className="py-2.5 px-3 align-middle text-right font-mono whitespace-nowrap">
+                          {dish.retailPrice <= 0 ? (
+                            <span className="text-3xs font-bold text-amber-700 dark:text-amber-300">Draft Rs. 0</span>
+                          ) : (
+                            <div>
+                              <span className="font-bold text-slate-800 dark:text-slate-200">{formatNPR(dish.retailPrice)}</span>
+                              {dish.previousPrice !== undefined && dish.previousPrice > 0 && dish.previousPrice !== dish.retailPrice && (
+                                <span className="ml-1.5 line-through text-3xs text-slate-400">{formatNPR(dish.previousPrice)}</span>
+                              )}
+                            </div>
+                          )}
+                        </td>
+                        <td className="py-2.5 px-3 align-middle text-right font-mono whitespace-nowrap">
+                          <div className="font-bold text-slate-900 dark:text-slate-100">
+                            {formatPriceUpdateNPR(foodCostNpr)}
+                          </div>
+                          {dishCostReview.changes.length > 0 && (
+                            <div className="text-3xs font-semibold text-blue-600 dark:text-blue-400">
+                              → {formatPriceUpdateNPR(dishCostReview.proposedRecipeCost)}
+                            </div>
+                          )}
+                        </td>
+                        <td className="py-2.5 px-3 align-middle text-right font-mono whitespace-nowrap">
+                          <span
+                            className={`inline-flex items-center gap-1 font-bold ${
+                              isHighCost ? 'text-rose-600 dark:text-rose-400' : 'text-emerald-600 dark:text-emerald-400'
+                            }`}
+                          >
+                            {foodCostPercent}%
+                            {isHighCost && <AlertTriangle className="w-3 h-3 text-rose-500" />}
+                          </span>
+                          <span className="text-3xs text-slate-400 ml-1">/ {threshold}%</span>
+                        </td>
+                        <td className="py-2.5 px-3 align-middle whitespace-nowrap">
+                          {dishCostReview.changes.length > 0 ? (
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                toggleIngredientsExpanded(rowKey);
+                              }}
+                              className={`inline-flex items-center gap-1 px-2 py-0.5 rounded font-bold text-3xs border cursor-pointer ${
+                                isMajorShift
+                                  ? 'bg-amber-100 dark:bg-amber-950/60 text-amber-800 dark:text-amber-200 border-amber-300/80 dark:border-amber-700'
+                                  : 'bg-blue-50 dark:bg-blue-950/60 text-blue-700 dark:text-blue-200 border-blue-200 dark:border-blue-800'
+                              }`}
+                            >
+                              <RefreshCw className="w-2.5 h-2.5" />
+                              <span>
+                                Price Update ({dishCostReview.changes.length}) ·{' '}
+                                {dishCostReview.costChangePercent > 0 ? '+' : ''}
+                                {dishCostReview.costChangePercent}%
+                              </span>
+                            </button>
+                          ) : dishWarnings.length > 0 ? (
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                toggleIngredientsExpanded(rowKey);
+                              }}
+                              className="inline-flex items-center gap-1 text-3xs font-semibold text-amber-700 dark:text-amber-300 hover:underline cursor-pointer"
+                            >
+                              <AlertTriangle className="w-3 h-3 shrink-0" />
+                              <span>Needs Review ({dishWarnings.length})</span>
+                            </button>
+                          ) : ingredients.length === 0 ? (
+                            <span className="text-3xs font-semibold text-slate-400">Unmapped</span>
+                          ) : (
+                            <span className="inline-flex items-center gap-1 text-3xs font-semibold text-emerald-700 dark:text-emerald-400">
+                              <CheckCircle2 className="w-3 h-3 shrink-0" />
+                              <span>Mapped</span>
+                            </span>
+                          )}
+                        </td>
+                        <td className="py-2.5 px-3 align-middle text-right whitespace-nowrap">
+                          <div className="inline-flex items-center justify-end gap-1.5">
+                            {dishCostReview.changes.length > 0 && canUpdateRecipes && (
+                              <>
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    void handleAcceptDishCostChange(dish);
+                                  }}
+                                  className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-blue-600 hover:bg-blue-700 text-white text-3xs font-bold cursor-pointer"
+                                  title="Accept updated cost"
+                                >
+                                  <Check className="w-3 h-3" />
+                                  <span>Accept</span>
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    void handleDismissDishCostChange(dish);
+                                  }}
+                                  className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-white dark:bg-slate-900 border border-blue-200 dark:border-blue-800 text-slate-700 dark:text-slate-200 hover:bg-blue-50 dark:hover:bg-slate-800 text-3xs font-semibold cursor-pointer"
+                                  title="Keep current cost"
+                                >
+                                  <X className="w-3 h-3" />
+                                  <span>Keep</span>
+                                </button>
+                              </>
+                            )}
+                            {canUpdateRecipes && (
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  handleOpenEditRecipe(dish);
+                                }}
+                                className="p-1.5 rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-blue-50 hover:text-blue-600 dark:hover:bg-slate-800 text-slate-500 cursor-pointer"
+                                title="Edit Recipe BOM"
+                              >
+                                <Edit2 className="w-3.5 h-3.5" />
+                              </button>
+                            )}
+                          </div>
+                        </td>
+                      </tr>
+
+                      {isExpanded && (
+                        <tr className="bg-slate-50/70 dark:bg-slate-950/40">
+                          <td colSpan={colSpan} className="px-4 py-3 space-y-2.5">
+                            {dishWarnings.length > 0 && (
+                              <div className="p-2 rounded-lg bg-amber-50 dark:bg-amber-950/40 border border-amber-200/80 dark:border-amber-800/70 text-3xs text-amber-800 dark:text-amber-200 space-y-0.5">
+                                {dishWarnings.map((w, wi) => (
+                                  <div key={wi} className="flex items-start gap-1">
+                                    <AlertTriangle className="w-3 h-3 shrink-0 mt-0.5 text-amber-600" />
+                                    <span>{w}</span>
+                                  </div>
+                                ))}
+                              </div>
+                            )}
+
+                            {dishCostReview.changes.length > 0 && (
+                              <div className="p-2.5 rounded-xl bg-blue-50/90 dark:bg-blue-950/40 border border-blue-200 dark:border-blue-800/80 space-y-2 text-3xs max-w-2xl">
+                                <div className="flex items-center justify-between gap-2">
+                                  <span className="font-bold text-blue-900 dark:text-blue-200 flex items-center gap-1">
+                                    <RefreshCw className="w-3 h-3 text-blue-600 shrink-0" />
+                                    <span>Price Update ({dishCostReview.changes.length})</span>
+                                  </span>
+                                  <span
+                                    className={`px-1.5 py-0.5 rounded font-bold border whitespace-nowrap ${
+                                      isMajorShift
+                                        ? 'bg-amber-100 dark:bg-amber-950/70 text-amber-800 dark:text-amber-200 border-amber-300/80 dark:border-amber-700'
+                                        : 'bg-blue-100/80 dark:bg-blue-900/50 text-blue-700 dark:text-blue-200 border-blue-200 dark:border-blue-800'
+                                    }`}
+                                  >
+                                    {crossesTarget && !dishCostReview.exceedsThreshold
+                                      ? `Crosses Target ${threshold}%`
+                                      : dishCostReview.exceedsThreshold
+                                      ? '≥ 5% Shift'
+                                      : '< 5% Minor'}{' '}
+                                    ({dishCostReview.costChangePercent > 0 ? '+' : ''}
+                                    {dishCostReview.costChangePercent}%)
+                                  </span>
+                                </div>
+                                <div className="grid grid-cols-[minmax(0,1fr)_auto_auto_auto] gap-x-2 gap-y-1 items-center tabular-nums">
+                                  <span className="font-bold text-slate-700 dark:text-slate-200 pb-1 border-b border-blue-200/70 dark:border-blue-800/60">
+                                    Total Cost
+                                  </span>
+                                  <span className="text-right font-mono font-bold text-slate-600 dark:text-slate-300 pb-1 border-b border-blue-200/70 dark:border-blue-800/60 whitespace-nowrap">
+                                    {formatPriceUpdateNPR(dishCostReview.currentRecipeCost)}
+                                  </span>
+                                  <span className="text-center text-slate-400 pb-1 border-b border-blue-200/70 dark:border-blue-800/60">→</span>
+                                  <span className="text-right font-mono font-bold text-blue-900 dark:text-blue-100 pb-1 border-b border-blue-200/70 dark:border-blue-800/60 whitespace-nowrap">
+                                    {formatPriceUpdateNPR(dishCostReview.proposedRecipeCost)}
+                                  </span>
+                                  {dishCostReview.changes.map((chg, ci) => {
+                                    const isUp = chg.newTotalCost > chg.oldTotalCost;
+                                    const tone = isUp ? 'text-rose-600 dark:text-rose-400' : 'text-blue-600 dark:text-blue-400';
+                                    return (
+                                      <React.Fragment key={ci}>
+                                        <span className="truncate text-slate-700 dark:text-slate-300">
+                                          {chg.ingredientName}
+                                          {chg.portionLabel ? ` [${chg.portionLabel}]` : ''} ({chg.quantityRequired} {chg.unit})
+                                        </span>
+                                        <span className={`text-right font-mono font-semibold whitespace-nowrap ${tone}`}>
+                                          {formatPriceUpdateNPR(chg.oldTotalCost)}
+                                        </span>
+                                        <span className={`text-center ${tone}`}>→</span>
+                                        <span className={`text-right font-mono font-semibold whitespace-nowrap ${tone}`}>
+                                          {formatPriceUpdateNPR(chg.newTotalCost)}
+                                        </span>
+                                      </React.Fragment>
+                                    );
+                                  })}
+                                </div>
+                              </div>
+                            )}
+
+                            {ingredients.length > 0 && (
+                              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-1.5">
+                                {ingredients.map((ing, idx) => {
+                                  const unitMissing = Boolean(ing.uomMissing || !normalizeUnitSymbol(ing.unit));
+                                  return (
+                                    <div
+                                      key={idx}
+                                      className={`flex items-center justify-between text-2xs p-1.5 rounded-lg border ${
+                                        unitMissing
+                                          ? 'bg-amber-50/70 dark:bg-amber-950/30 border-amber-200 dark:border-amber-800'
+                                          : 'bg-white dark:bg-slate-900 border-slate-200/80 dark:border-slate-800'
+                                      }`}
+                                    >
+                                      <div className="flex items-center gap-1 min-w-0">
+                                        {ing.ingredientType === 'sub_recipe' && (
+                                          <span className="px-1 py-0.5 rounded bg-purple-100 dark:bg-purple-950 text-purple-700 dark:text-purple-300 text-3xs font-bold uppercase shrink-0">
+                                            Prep
+                                          </span>
+                                        )}
+                                        {ing.prepStage && (
+                                          <span className="px-1 py-0.5 rounded bg-indigo-100 dark:bg-indigo-950 text-indigo-700 dark:text-indigo-300 text-3xs font-bold uppercase shrink-0">
+                                            {ing.prepStage}
+                                          </span>
+                                        )}
+                                        <span className="text-slate-700 dark:text-slate-300 font-medium truncate">
+                                          {ing.ingredientName}
+                                        </span>
+                                      </div>
+                                      <div className="flex items-center gap-2 font-mono shrink-0">
+                                        {unitMissing ? (
+                                          <span className="text-amber-700 dark:text-amber-300 font-bold">
+                                            {ing.quantityRequired} ⚠ Missing UOM
+                                          </span>
+                                        ) : (
+                                          <span className="text-slate-500">
+                                            {ing.quantityRequired} {normalizeUnitSymbol(ing.unit) || ing.unit}
+                                          </span>
+                                        )}
+                                        <span className="font-bold text-slate-900 dark:text-slate-100">
+                                          {formatNPR(ing.totalCost)}
+                                        </span>
+                                      </div>
+                                    </div>
+                                  );
+                                })}
+                              </div>
+                            )}
+                          </td>
+                        </tr>
+                      )}
+                    </React.Fragment>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
+
       {/* Recipe Cards Grid */}
+      {layoutMode === 'cards' && (
       <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
         {/* Prep / Sub-Recipe Cards */}
         {filteredSubRecipes.map(sub => {
           const ingredients = sub.ingredients || [];
           const subWarnings = getSubRecipeWarnings(sub);
+          const subCostReview = getSubRecipeCostReview(sub);
           const yieldQty = Number(sub.yieldQuantity || 1);
           const yieldUnit = normalizeUnitSymbol(sub.yieldUnit) || sub.yieldUnit || 'batch';
           const costPerUnit = yieldQty > 0 ? Number(sub.totalCost || 0) / yieldQty : Number(sub.totalCost || 0);
@@ -1850,75 +2720,182 @@ export const RecipesView: React.FC = () => {
                   </div>
                 )}
 
-                {/* Ingredients List */}
-                <div className="mt-3 space-y-1.5">
-                  <span className="text-3xs font-bold text-slate-400 uppercase tracking-wider">
-                    Batch Ingredients ({ingredients.length})
-                  </span>
-                  {ingredients.length === 0 ? (
-                    <p className="text-3xs text-amber-600 bg-amber-50 dark:bg-amber-950/40 p-2 rounded-lg border border-amber-200/60">
-                      No ingredients mapped yet.
-                    </p>
-                  ) : (
-                    <div className="space-y-1 max-h-40 overflow-y-auto pr-1">
-                      {ingredients.map((ing, idx) => {
-                        const unitMissing = Boolean(ing.uomMissing || !normalizeUnitSymbol(ing.unit));
+                {/* Pending Pantry / Prep Cost Changes Review Box */}
+                {subCostReview.changes.length > 0 && (
+                  <div
+                    onClick={(e) => e.stopPropagation()}
+                    className="mt-2.5 p-2.5 rounded-xl bg-blue-50/90 dark:bg-blue-950/40 border border-blue-200 dark:border-blue-800/80 space-y-2 text-3xs"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-bold text-blue-900 dark:text-blue-200 flex items-center gap-1">
+                        <RefreshCw className="w-3 h-3 text-blue-600 shrink-0" />
+                        <span>Price Update ({subCostReview.changes.length})</span>
+                      </span>
+                      <span
+                        className={`px-1.5 py-0.5 rounded font-bold border whitespace-nowrap ${
+                          subCostReview.exceedsThreshold
+                            ? 'bg-amber-100 dark:bg-amber-950/70 text-amber-800 dark:text-amber-200 border-amber-300/80 dark:border-amber-700'
+                            : 'bg-blue-100/80 dark:bg-blue-900/50 text-blue-700 dark:text-blue-200 border-blue-200 dark:border-blue-800'
+                        }`}
+                      >
+                        {subCostReview.exceedsThreshold ? '≥ 5% Shift' : '< 5% Minor'} (
+                        {subCostReview.costChangePercent > 0 ? '+' : ''}
+                        {subCostReview.costChangePercent}%)
+                      </span>
+                    </div>
+
+                    <div className="grid grid-cols-[minmax(0,1fr)_auto_auto_auto] gap-x-1.5 gap-y-1 items-center tabular-nums">
+                      <span className="font-bold text-slate-700 dark:text-slate-200 pb-1 border-b border-blue-200/70 dark:border-blue-800/60">
+                        Batch Cost
+                      </span>
+                      <span className="text-right font-mono font-bold text-slate-600 dark:text-slate-300 pb-1 border-b border-blue-200/70 dark:border-blue-800/60 whitespace-nowrap">
+                        {formatPriceUpdateNPR(subCostReview.currentRecipeCost)}
+                      </span>
+                      <span className="text-center text-slate-400 pb-1 border-b border-blue-200/70 dark:border-blue-800/60">
+                        →
+                      </span>
+                      <span className="text-right font-mono font-bold text-blue-900 dark:text-blue-100 pb-1 border-b border-blue-200/70 dark:border-blue-800/60 whitespace-nowrap">
+                        {formatPriceUpdateNPR(subCostReview.proposedRecipeCost)}
+                      </span>
+
+                      {(expandedCostReviewIds.has(`sub:${sub.id}`)
+                        ? subCostReview.changes
+                        : subCostReview.changes.slice(0, 3)
+                      ).map((chg, ci) => {
+                        const isUp = chg.newTotalCost > chg.oldTotalCost;
+                        const tone = isUp
+                          ? 'text-rose-600 dark:text-rose-400'
+                          : 'text-blue-600 dark:text-blue-400';
                         return (
-                          <div
-                            key={idx}
-                            className={`flex items-center justify-between text-2xs p-1.5 rounded-lg border ${
-                              unitMissing
-                                ? 'bg-amber-50/70 dark:bg-amber-950/30 border-amber-200 dark:border-amber-800'
-                                : 'bg-slate-50/80 dark:bg-slate-800/40 border-slate-100 dark:border-slate-800'
-                            }`}
-                          >
-                            <div className="flex items-center gap-1 min-w-0">
-                              {ing.prepStage && (
-                                <span className="px-1 py-0.5 rounded bg-indigo-100 dark:bg-indigo-950 text-indigo-700 dark:text-indigo-300 text-3xs font-bold uppercase shrink-0">
-                                  {ing.prepStage}
-                                </span>
-                              )}
-                              <span className="text-slate-700 dark:text-slate-300 font-medium truncate">
-                                {ing.ingredientName}
-                              </span>
-                            </div>
-                            <div className="flex items-center gap-2 font-mono shrink-0">
-                              {unitMissing ? (
-                                <span className="text-amber-700 dark:text-amber-300 font-bold">
-                                  {ing.quantityRequired} ⚠ Missing UOM
-                                </span>
-                              ) : (
-                                <span className="text-slate-500">{ing.quantityRequired} {normalizeUnitSymbol(ing.unit) || ing.unit}</span>
-                              )}
-                              <span className="font-bold text-slate-900 dark:text-slate-100">{formatNPR(ing.totalCost)}</span>
-                            </div>
-                          </div>
+                          <React.Fragment key={ci}>
+                            <span className="truncate text-slate-700 dark:text-slate-300">
+                              {chg.ingredientName} ({chg.quantityRequired} {chg.unit})
+                            </span>
+                            <span className={`text-right font-mono font-semibold whitespace-nowrap ${tone}`}>
+                              {formatPriceUpdateNPR(chg.oldTotalCost)}
+                            </span>
+                            <span className={`text-center ${tone}`}>→</span>
+                            <span className={`text-right font-mono font-semibold whitespace-nowrap ${tone}`}>
+                              {formatPriceUpdateNPR(chg.newTotalCost)}
+                            </span>
+                          </React.Fragment>
                         );
                       })}
                     </div>
+
+                    {subCostReview.changes.length > 3 && (
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          toggleCostReviewExpanded(`sub:${sub.id}`);
+                        }}
+                        className="text-3xs text-blue-700 dark:text-blue-300 hover:text-blue-800 dark:hover:text-blue-200 font-semibold hover:underline cursor-pointer text-left"
+                      >
+                        {expandedCostReviewIds.has(`sub:${sub.id}`)
+                          ? 'Show fewer changes'
+                          : `+${subCostReview.changes.length - 3} more ingredient change(s)`}
+                      </button>
+                    )}
+
+                    {canUpdateRecipes && (
+                      <div className="flex items-center gap-1.5 pt-0.5">
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            void handleAcceptSubRecipeCostChange(sub);
+                          }}
+                          className="flex-1 inline-flex items-center justify-center gap-1 px-2 py-1 rounded-lg bg-blue-600 hover:bg-blue-700 text-white font-bold cursor-pointer"
+                        >
+                          <Check className="w-3 h-3" />
+                          <span>Accept Cost</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            void handleDismissSubRecipeCostChange(sub);
+                          }}
+                          className="flex-1 inline-flex items-center justify-center gap-1 px-2 py-1 rounded-lg bg-white dark:bg-slate-900 border border-blue-200 dark:border-blue-800 text-slate-700 dark:text-slate-200 hover:bg-blue-50 dark:hover:bg-slate-800 font-semibold cursor-pointer"
+                        >
+                          <X className="w-3 h-3" />
+                          <span>Keep Current</span>
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {/* Ingredients List */}
+                <div className="mt-3 space-y-1.5">
+                  {ingredients.length === 0 ? (
+                    <>
+                      <span className="text-3xs font-bold text-slate-400 uppercase tracking-wider">
+                        Batch Ingredients (0)
+                      </span>
+                      <p className="text-3xs text-amber-600 bg-amber-50 dark:bg-amber-950/40 p-2 rounded-lg border border-amber-200/60">
+                        No ingredients mapped yet.
+                      </p>
+                    </>
+                  ) : (
+                    <>
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          toggleIngredientsExpanded(`sub:${sub.id}`);
+                        }}
+                        className="w-full flex items-center justify-between text-3xs font-bold text-slate-400 hover:text-slate-600 dark:hover:text-slate-300 uppercase tracking-wider cursor-pointer py-0.5"
+                      >
+                        <span>Batch Ingredients ({ingredients.length})</span>
+                        <ChevronDown
+                          className={`w-3.5 h-3.5 transition-transform ${
+                            expandedIngredientsIds.has(`sub:${sub.id}`) ? 'rotate-180' : ''
+                          }`}
+                        />
+                      </button>
+                      {expandedIngredientsIds.has(`sub:${sub.id}`) && (
+                        <div className="space-y-1 max-h-40 overflow-y-auto pr-1">
+                          {ingredients.map((ing, idx) => {
+                            const unitMissing = Boolean(ing.uomMissing || !normalizeUnitSymbol(ing.unit));
+                            return (
+                              <div
+                                key={idx}
+                                className={`flex items-center justify-between text-2xs p-1.5 rounded-lg border ${
+                                  unitMissing
+                                    ? 'bg-amber-50/70 dark:bg-amber-950/30 border-amber-200 dark:border-amber-800'
+                                    : 'bg-slate-50/80 dark:bg-slate-800/40 border-slate-100 dark:border-slate-800'
+                                }`}
+                              >
+                                <div className="flex items-center gap-1 min-w-0">
+                                  {ing.prepStage && (
+                                    <span className="px-1 py-0.5 rounded bg-indigo-100 dark:bg-indigo-950 text-indigo-700 dark:text-indigo-300 text-3xs font-bold uppercase shrink-0">
+                                      {ing.prepStage}
+                                    </span>
+                                  )}
+                                  <span className="text-slate-700 dark:text-slate-300 font-medium truncate">
+                                    {ing.ingredientName}
+                                  </span>
+                                </div>
+                                <div className="flex items-center gap-2 font-mono shrink-0">
+                                  {unitMissing ? (
+                                    <span className="text-amber-700 dark:text-amber-300 font-bold">
+                                      {ing.quantityRequired} ⚠ Missing UOM
+                                    </span>
+                                  ) : (
+                                    <span className="text-slate-500">{ing.quantityRequired} {normalizeUnitSymbol(ing.unit) || ing.unit}</span>
+                                  )}
+                                  <span className="font-bold text-slate-900 dark:text-slate-100">{formatNPR(ing.totalCost)}</span>
+                                </div>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </>
                   )}
                 </div>
-              </div>
-
-              <div className="pt-3 mt-3 border-t border-slate-100 dark:border-slate-800 flex items-center justify-between">
-                <span className="text-3xs text-slate-400">
-                  Linkable in Menu Dishes
-                </span>
-                {canUpdateRecipes ? (
-                  <button
-                    type="button"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      handleOpenSubRecipeModal(sub);
-                    }}
-                    className="text-xs font-semibold text-purple-600 dark:text-purple-400 hover:underline flex items-center gap-1 cursor-pointer"
-                  >
-                    <span>Configure Prep Recipe</span>
-                    <ArrowRight className="w-3 h-3" />
-                  </button>
-                ) : (
-                  <span className="text-3xs font-semibold text-slate-400">View Only</span>
-                )}
               </div>
             </div>
           );
@@ -1928,6 +2905,7 @@ export const RecipesView: React.FC = () => {
         {filteredMenuItems.map(dish => {
           const ingredients = dish.recipeIngredients || [];
           const dishWarnings = getDishWarnings(dish);
+          const dishCostReview = getDishCostReview(dish);
           const foodCostNpr = ingredients.reduce((sum, i) => sum + Number(i.totalCost || 0), 0);
           const foodCostPercent = dish.retailPrice > 0 ? Math.round((foodCostNpr / dish.retailPrice) * 100) : 0;
           const threshold = dish.targetFoodCostPercent || 35;
@@ -2033,87 +3011,207 @@ export const RecipesView: React.FC = () => {
                   </div>
                 )}
 
+                {dishCostReview.changes.length > 0 && (() => {
+                  const proposedFcPct =
+                    dish.retailPrice > 0
+                      ? Math.round((dishCostReview.proposedRecipeCost / dish.retailPrice) * 100)
+                      : 0;
+                  const crossesTarget =
+                    dish.retailPrice > 0 && proposedFcPct > threshold && foodCostPercent <= threshold;
+                  const isMajorShift = dishCostReview.exceedsThreshold || crossesTarget;
+
+                  return (
+                    <div
+                      onClick={(e) => e.stopPropagation()}
+                      className="mt-2.5 p-2.5 rounded-xl bg-blue-50/90 dark:bg-blue-950/40 border border-blue-200 dark:border-blue-800/80 space-y-2 text-3xs"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-bold text-blue-900 dark:text-blue-200 flex items-center gap-1">
+                          <RefreshCw className="w-3 h-3 text-blue-600 shrink-0" />
+                          <span>Price Update ({dishCostReview.changes.length})</span>
+                        </span>
+                        <span
+                          className={`px-1.5 py-0.5 rounded font-bold border whitespace-nowrap ${
+                            isMajorShift
+                              ? 'bg-amber-100 dark:bg-amber-950/70 text-amber-800 dark:text-amber-200 border-amber-300/80 dark:border-amber-700'
+                              : 'bg-blue-100/80 dark:bg-blue-900/50 text-blue-700 dark:text-blue-200 border-blue-200 dark:border-blue-800'
+                          }`}
+                        >
+                          {crossesTarget && !dishCostReview.exceedsThreshold
+                            ? `Crosses Target ${threshold}%`
+                            : dishCostReview.exceedsThreshold
+                            ? '≥ 5% Shift'
+                            : '< 5% Minor'}{' '}
+                          ({dishCostReview.costChangePercent > 0 ? '+' : ''}
+                          {dishCostReview.costChangePercent}%)
+                        </span>
+                      </div>
+
+                      <div className="grid grid-cols-[minmax(0,1fr)_auto_auto_auto] gap-x-1.5 gap-y-1 items-center tabular-nums">
+                        <span className="font-bold text-slate-700 dark:text-slate-200 pb-1 border-b border-blue-200/70 dark:border-blue-800/60">
+                          Total Cost
+                        </span>
+                        <span className="text-right font-mono font-bold text-slate-600 dark:text-slate-300 pb-1 border-b border-blue-200/70 dark:border-blue-800/60 whitespace-nowrap">
+                          {formatPriceUpdateNPR(dishCostReview.currentRecipeCost)}
+                        </span>
+                        <span className="text-center text-slate-400 pb-1 border-b border-blue-200/70 dark:border-blue-800/60">
+                          →
+                        </span>
+                        <span className="text-right font-mono font-bold text-blue-900 dark:text-blue-100 pb-1 border-b border-blue-200/70 dark:border-blue-800/60 whitespace-nowrap">
+                          {formatPriceUpdateNPR(dishCostReview.proposedRecipeCost)}
+                        </span>
+
+                        {(expandedCostReviewIds.has(`dish:${dish.id}`)
+                          ? dishCostReview.changes
+                          : dishCostReview.changes.slice(0, 3)
+                        ).map((chg, ci) => {
+                          const isUp = chg.newTotalCost > chg.oldTotalCost;
+                          const tone = isUp
+                            ? 'text-rose-600 dark:text-rose-400'
+                            : 'text-blue-600 dark:text-blue-400';
+                          return (
+                            <React.Fragment key={ci}>
+                              <span className="truncate text-slate-700 dark:text-slate-300">
+                                {chg.ingredientName}
+                                {chg.portionLabel ? ` [${chg.portionLabel}]` : ''} ({chg.quantityRequired} {chg.unit})
+                              </span>
+                              <span className={`text-right font-mono font-semibold whitespace-nowrap ${tone}`}>
+                                {formatPriceUpdateNPR(chg.oldTotalCost)}
+                              </span>
+                              <span className={`text-center ${tone}`}>→</span>
+                              <span className={`text-right font-mono font-semibold whitespace-nowrap ${tone}`}>
+                                {formatPriceUpdateNPR(chg.newTotalCost)}
+                              </span>
+                            </React.Fragment>
+                          );
+                        })}
+                      </div>
+
+                      {dishCostReview.changes.length > 3 && (
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            toggleCostReviewExpanded(`dish:${dish.id}`);
+                          }}
+                          className="text-3xs text-blue-700 dark:text-blue-300 hover:text-blue-800 dark:hover:text-blue-200 font-semibold hover:underline cursor-pointer text-left"
+                        >
+                          {expandedCostReviewIds.has(`dish:${dish.id}`)
+                            ? 'Show fewer changes'
+                            : `+${dishCostReview.changes.length - 3} more ingredient change(s)`}
+                        </button>
+                      )}
+
+                      {canUpdateRecipes && (
+                        <div className="flex items-center gap-1.5 pt-0.5">
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              void handleAcceptDishCostChange(dish);
+                            }}
+                            className="flex-1 inline-flex items-center justify-center gap-1 px-2 py-1 rounded-lg bg-blue-600 hover:bg-blue-700 text-white font-bold cursor-pointer"
+                          >
+                            <Check className="w-3 h-3" />
+                            <span>Accept Cost</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              void handleDismissDishCostChange(dish);
+                            }}
+                            className="flex-1 inline-flex items-center justify-center gap-1 px-2 py-1 rounded-lg bg-white dark:bg-slate-900 border border-blue-200 dark:border-blue-800 text-slate-700 dark:text-slate-200 hover:bg-blue-50 dark:hover:bg-slate-800 font-semibold cursor-pointer"
+                          >
+                            <X className="w-3 h-3" />
+                            <span>Keep Current</span>
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })()}
+
                 {/* Ingredients List */}
                 <div className="mt-3 space-y-1.5">
-                  <span className="text-3xs font-bold text-slate-400 uppercase tracking-wider">
-                    Mapped Ingredients ({ingredients.length})
-                  </span>
-
                   {ingredients.length === 0 ? (
-                    <p className="text-3xs text-amber-600 dark:text-amber-400 bg-amber-50 dark:bg-amber-950/40 p-2 rounded-lg border border-amber-200/60">
-                      No recipe mapped yet. Click Edit to link raw pantry items or prep recipes.
-                    </p>
+                    <>
+                      <span className="text-3xs font-bold text-slate-400 uppercase tracking-wider">
+                        Mapped Ingredients (0)
+                      </span>
+                      <p className="text-3xs text-amber-600 dark:text-amber-400 bg-amber-50 dark:bg-amber-950/40 p-2 rounded-lg border border-amber-200/60">
+                        No recipe mapped yet. Click Edit to link raw pantry items or prep recipes.
+                      </p>
+                    </>
                   ) : (
-                    <div className="space-y-1 max-h-36 overflow-y-auto pr-1">
-                      {ingredients.map((ing, idx) => {
-                        const unitMissing = Boolean(ing.uomMissing || !normalizeUnitSymbol(ing.unit));
-                        return (
-                          <div
-                            key={idx}
-                            className={`flex items-center justify-between text-2xs p-1.5 rounded-lg border ${
-                              unitMissing
-                                ? 'bg-amber-50/70 dark:bg-amber-950/30 border-amber-200 dark:border-amber-800'
-                                : 'bg-slate-50/80 dark:bg-slate-800/40 border-slate-100 dark:border-slate-800'
-                            }`}
-                          >
-                            <div className="flex items-center gap-1 min-w-0">
-                              {ing.ingredientType === 'sub_recipe' && (
-                                <span className="px-1 py-0.5 rounded bg-purple-100 dark:bg-purple-950 text-purple-700 dark:text-purple-300 text-3xs font-bold uppercase shrink-0">
-                                  Prep
-                                </span>
-                              )}
-                              {ing.prepStage && (
-                                <span className="px-1 py-0.5 rounded bg-indigo-100 dark:bg-indigo-950 text-indigo-700 dark:text-indigo-300 text-3xs font-bold uppercase shrink-0">
-                                  {ing.prepStage}
-                                </span>
-                              )}
-                              <span className="text-slate-700 dark:text-slate-300 font-medium truncate">
-                                {ing.ingredientName}
-                              </span>
-                            </div>
-                            <div className="flex items-center gap-2 font-mono shrink-0">
-                              {unitMissing ? (
-                                <span className="text-amber-700 dark:text-amber-300 font-bold">
-                                  {ing.quantityRequired} ⚠ Missing UOM
-                                </span>
-                              ) : (
-                                <span className="text-slate-500">{ing.quantityRequired} {normalizeUnitSymbol(ing.unit) || ing.unit}</span>
-                              )}
-                              <span className="font-bold text-slate-900 dark:text-slate-100">{formatNPR(ing.totalCost)}</span>
-                            </div>
-                          </div>
-                        );
-                      })}
-                    </div>
+                    <>
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          toggleIngredientsExpanded(`dish:${dish.id}`);
+                        }}
+                        className="w-full flex items-center justify-between text-3xs font-bold text-slate-400 hover:text-slate-600 dark:hover:text-slate-300 uppercase tracking-wider cursor-pointer py-0.5"
+                      >
+                        <span>Mapped Ingredients ({ingredients.length})</span>
+                        <ChevronDown
+                          className={`w-3.5 h-3.5 transition-transform ${
+                            expandedIngredientsIds.has(`dish:${dish.id}`) ? 'rotate-180' : ''
+                          }`}
+                        />
+                      </button>
+                      {expandedIngredientsIds.has(`dish:${dish.id}`) && (
+                        <div className="space-y-1 max-h-36 overflow-y-auto pr-1">
+                          {ingredients.map((ing, idx) => {
+                            const unitMissing = Boolean(ing.uomMissing || !normalizeUnitSymbol(ing.unit));
+                            return (
+                              <div
+                                key={idx}
+                                className={`flex items-center justify-between text-2xs p-1.5 rounded-lg border ${
+                                  unitMissing
+                                    ? 'bg-amber-50/70 dark:bg-amber-950/30 border-amber-200 dark:border-amber-800'
+                                    : 'bg-slate-50/80 dark:bg-slate-800/40 border-slate-100 dark:border-slate-800'
+                                }`}
+                              >
+                                <div className="flex items-center gap-1 min-w-0">
+                                  {ing.ingredientType === 'sub_recipe' && (
+                                    <span className="px-1 py-0.5 rounded bg-purple-100 dark:bg-purple-950 text-purple-700 dark:text-purple-300 text-3xs font-bold uppercase shrink-0">
+                                      Prep
+                                    </span>
+                                  )}
+                                  {ing.prepStage && (
+                                    <span className="px-1 py-0.5 rounded bg-indigo-100 dark:bg-indigo-950 text-indigo-700 dark:text-indigo-300 text-3xs font-bold uppercase shrink-0">
+                                      {ing.prepStage}
+                                    </span>
+                                  )}
+                                  <span className="text-slate-700 dark:text-slate-300 font-medium truncate">
+                                    {ing.ingredientName}
+                                  </span>
+                                </div>
+                                <div className="flex items-center gap-2 font-mono shrink-0">
+                                  {unitMissing ? (
+                                    <span className="text-amber-700 dark:text-amber-300 font-bold">
+                                      {ing.quantityRequired} ⚠ Missing UOM
+                                    </span>
+                                  ) : (
+                                    <span className="text-slate-500">{ing.quantityRequired} {normalizeUnitSymbol(ing.unit) || ing.unit}</span>
+                                  )}
+                                  <span className="font-bold text-slate-900 dark:text-slate-100">{formatNPR(ing.totalCost)}</span>
+                                </div>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </>
                   )}
                 </div>
-              </div>
-
-              {/* Bottom Quick Button */}
-              <div className="pt-3 mt-3 border-t border-slate-100 dark:border-slate-800 flex items-center justify-between">
-                <span className="text-3xs text-slate-400">
-                  Auto-depletes on KOT (unit-converted)
-                </span>
-                {canUpdateRecipes ? (
-                  <button
-                    type="button"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      handleOpenEditRecipe(dish);
-                    }}
-                    className="text-xs font-semibold text-blue-600 dark:text-blue-400 hover:underline flex items-center gap-1 cursor-pointer"
-                  >
-                    <span>Configure Recipe</span>
-                    <ArrowRight className="w-3 h-3" />
-                  </button>
-                ) : (
-                  <span className="text-3xs font-semibold text-slate-400">View Only</span>
-                )}
               </div>
             </div>
           );
         })}
       </div>
+      )}
 
       {/* Edit Recipe BOM Modal (Menu Dish OR Prep / Sub-Recipe) */}
       {isEditModalOpen && (editingMode === 'sub_recipe' || selectedProduct) && (

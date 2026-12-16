@@ -60,6 +60,17 @@ export const AppShell: React.FC<LayoutProps> = ({
   const currentStaff = activePOSStaff || activeStaffUser;
   const permissions = currentStaff?.permissions;
 
+  const safeStaffName = String(currentStaff?.name || '').trim() || 'Staff';
+  const safeStaffRole = String(currentStaff?.role || 'staff').replace(/_/g, ' ');
+  const safeUserName = String(currentUser?.name || '').trim() || 'Owner';
+  const safeUserRole = String(currentUser?.role || 'owner').replace(/_/g, ' ');
+  const safeProducts = Array.isArray(products) ? products.filter(Boolean) : [];
+  const safeTickets = Array.isArray(kitchenTickets) ? kitchenTickets.filter(Boolean) : [];
+  const safeStockItems = Array.isArray(stockItems) ? stockItems.filter(Boolean) : [];
+  const safeWarehouses = Array.isArray(warehouses) ? warehouses.filter(Boolean) : [];
+  const safeStaffMembers = Array.isArray(staffMembers) ? staffMembers.filter(Boolean) : [];
+  const safeDiningTables = Array.isArray(diningTables) ? diningTables.filter(Boolean) : [];
+
   const { isOnline, isInstallable, promptInstall } = usePWA();
   const [showReconnectedNotice, setShowReconnectedNotice] = useState(false);
   const prevOnlineRef = useRef(isOnline);
@@ -87,7 +98,7 @@ export const AppShell: React.FC<LayoutProps> = ({
     try {
       // 1. Pull latest restaurant catalog, tables, tickets & settings from cloud when online
       if (isOnline && syncAllDataFromCloud) {
-        await withTimeout(syncAllDataFromCloud(restaurantId), 3000);
+        await withTimeout(syncAllDataFromCloud(restaurantId), 5000);
       }
 
       // 2. Trigger live PWA / Service Worker update check & clear stale runtime caches when online
@@ -164,13 +175,21 @@ export const AppShell: React.FC<LayoutProps> = ({
 
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(() => {
-    return localStorage.getItem('quickims_sidebar_collapsed') === 'true';
+    try {
+      return localStorage.getItem('quickims_sidebar_collapsed') === 'true';
+    } catch {
+      return false;
+    }
   });
 
   const toggleSidebar = () => {
     setSidebarCollapsed(prev => {
       const next = !prev;
-      localStorage.setItem('quickims_sidebar_collapsed', String(next));
+      try {
+        localStorage.setItem('quickims_sidebar_collapsed', String(next));
+      } catch {
+        // ignore storage errors
+      }
       return next;
     });
   };
@@ -202,19 +221,21 @@ export const AppShell: React.FC<LayoutProps> = ({
   }, [selectedTab, currentStaff]);
 
   // Live counts for Kitchen KDS, Bar BOT, and Low Stock Raw Ingredients
-  const activeKDSCount = (kitchenTickets || []).filter(k => k.status === 'in_kitchen' || k.status === 'pending').length;
-  const activeBOTCount = (kitchenTickets || []).filter(k => {
+  const activeKDSCount = safeTickets.filter(k => k.status === 'in_kitchen' || k.status === 'pending').length;
+  const activeBOTCount = safeTickets.filter(k => {
     if (k.status === 'completed' || k.status === 'cancelled') return false;
-    return (k.items || []).some(i => {
+    const items = Array.isArray(k.items) ? k.items : [];
+    return items.some(i => {
+      if (!i) return false;
       const lower = String(i.productName || '').toLowerCase();
       return i.course === 'beverage' || lower.includes('beer') || lower.includes('drink') || 
              lower.includes('cocktail') || lower.includes('tea') || lower.includes('coffee') || 
              lower.includes('wine') || lower.includes('mocktail') || lower.includes('juice');
     });
   }).length;
-  const lowStockCount = (stockItems && stockItems.length > 0)
-    ? stockItems.filter(s => Number(s.currentStock || 0) <= Number(s.minReorderLevel || 0)).length
-    : products.filter(p => p.trackStock && p.currentStock <= p.reorderLevel).length;
+  const lowStockCount = safeStockItems.length > 0
+    ? safeStockItems.filter(s => Number(s.currentStock || 0) <= Number(s.minReorderLevel || 0)).length
+    : safeProducts.filter(p => p.trackStock && Number(p.currentStock ?? 0) <= Number(p.reorderLevel ?? 0)).length;
 
   // Logical Nav Groups - Structured into 6 Sections:
   // 1. Core (Dashboard, POS, KDS, BOT)
@@ -411,13 +432,13 @@ export const AppShell: React.FC<LayoutProps> = ({
           {/* Mobile Staff Operator Badge */}
           <div
             className="flex items-center gap-1.5 px-2 py-1 rounded-lg bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-3xs font-bold"
-            title={currentStaff ? `${currentStaff.name} (${currentStaff.role.replace(/_/g, ' ')})` : (currentUser.name || 'Owner')}
+            title={currentStaff ? `${safeStaffName} (${safeStaffRole})` : safeUserName}
           >
             <span 
               className="w-2 h-2 rounded-full shrink-0" 
               style={{ backgroundColor: currentStaff?.avatarColor || '#2563eb' }} 
             />
-            <span className="truncate max-w-[70px] text-slate-800 dark:text-slate-200">{currentStaff?.name.split(' ')[0] || 'Staff'}</span>
+            <span className="truncate max-w-[70px] text-slate-800 dark:text-slate-200">{currentStaff ? safeStaffName.split(' ')[0] : 'Staff'}</span>
           </div>
           
           <span 
@@ -463,8 +484,8 @@ export const AppShell: React.FC<LayoutProps> = ({
               onChange={(e) => setCurrentWarehouseId(e.target.value)}
               className="w-full bg-slate-50 dark:bg-slate-800 text-xs text-slate-700 dark:text-slate-300 border border-slate-200 dark:border-slate-700 rounded-md px-2.5 py-1.5 outline-hidden focus:border-blue-500"
             >
-              {warehouses.map(w => (
-                <option key={w.id} value={w.id}>{w.name}</option>
+              {safeWarehouses.map(w => (
+                <option key={w.id} value={w.id}>{w.name || 'Store'}</option>
               ))}
             </select>
           </div>
@@ -565,25 +586,25 @@ export const AppShell: React.FC<LayoutProps> = ({
               <button
                 onClick={() => setShowRoleSwitcher(!showRoleSwitcher)}
                 className="w-10 h-10 rounded-full flex items-center justify-center hover:ring-2 hover:ring-blue-500/50 transition-all cursor-pointer"
-                title={currentStaff ? `Staff: ${currentStaff.name}` : `User: ${currentUser.name}`}
+                title={currentStaff ? `Staff: ${safeStaffName}` : `User: ${safeUserName}`}
               >
                 {currentStaff ? (
                   <div 
                     className="w-8 h-8 rounded-full text-white text-xs font-bold flex items-center justify-center shadow-xs"
                     style={{ backgroundColor: currentStaff.avatarColor || '#2563eb' }}
                   >
-                    {currentStaff.name.charAt(0).toUpperCase()}
+                    {safeStaffName.charAt(0).toUpperCase()}
                   </div>
-                ) : currentUser.photoURL ? (
+                ) : currentUser?.photoURL ? (
                   <img 
                     src={currentUser.photoURL} 
-                    alt={currentUser.name} 
+                    alt={safeUserName} 
                     className="w-8 h-8 rounded-full object-cover ring-1 ring-blue-500/30" 
                     referrerPolicy="no-referrer"
                   />
                 ) : (
                   <div className="w-8 h-8 rounded-full bg-blue-100 dark:bg-blue-900/60 text-blue-700 dark:text-blue-300 text-xs font-semibold flex items-center justify-center">
-                    {currentUser.name.charAt(0).toUpperCase()}
+                    {safeUserName.charAt(0).toUpperCase()}
                   </div>
                 )}
               </button>
@@ -600,10 +621,10 @@ export const AppShell: React.FC<LayoutProps> = ({
                           </span>
                         </div>
                         <p className="text-xs font-bold text-slate-900 dark:text-slate-100 truncate">
-                          {currentStaff?.name || currentUser.name}
+                          {currentStaff ? safeStaffName : safeUserName}
                         </p>
                         <p className="text-3xs text-slate-500 truncate">
-                          {currentStaff ? currentStaff.role.replace(/_/g, ' ') : (currentUser.email || 'Admin')}
+                          {currentStaff ? safeStaffRole : (currentUser?.email || 'Admin')}
                         </p>
                       </div>
                     </div>
@@ -614,7 +635,7 @@ export const AppShell: React.FC<LayoutProps> = ({
                           Switch Staff (Test Permissions):
                         </p>
                         <div className="space-y-1 max-h-48 overflow-y-auto">
-                          {staffMembers.map(staff => (
+                          {safeStaffMembers.map(staff => (
                             <button
                               key={staff.id}
                               onClick={() => {
@@ -632,10 +653,10 @@ export const AppShell: React.FC<LayoutProps> = ({
                                   className="w-2 h-2 rounded-full shrink-0" 
                                   style={{ backgroundColor: staff.avatarColor || '#2563eb' }} 
                                 />
-                                <span className="truncate">{staff.name}</span>
+                                <span className="truncate">{staff.name || 'Staff'}</span>
                               </div>
                               <span className="text-[10px] text-slate-400 capitalize shrink-0 ml-1">
-                                {staff.role.replace(/_/g, ' ')}
+                                {String(staff.role || 'staff').replace(/_/g, ' ')}
                               </span>
                             </button>
                           ))}
@@ -685,28 +706,28 @@ export const AppShell: React.FC<LayoutProps> = ({
                       className="w-7 h-7 rounded-full text-white text-xs font-bold flex items-center justify-center shrink-0 shadow-xs"
                       style={{ backgroundColor: currentStaff.avatarColor || '#2563eb' }}
                     >
-                      {currentStaff.name.charAt(0).toUpperCase()}
+                      {safeStaffName.charAt(0).toUpperCase()}
                     </div>
-                  ) : currentUser.photoURL ? (
+                  ) : currentUser?.photoURL ? (
                     <img 
                       src={currentUser.photoURL} 
-                      alt={currentUser.name} 
+                      alt={safeUserName} 
                       className="w-6 h-6 rounded-full object-cover shrink-0 ring-1 ring-blue-500/30" 
                       referrerPolicy="no-referrer"
                     />
                   ) : (
                     <div className="w-6 h-6 rounded-full bg-blue-100 dark:bg-blue-900/60 text-blue-700 dark:text-blue-300 text-2xs font-semibold flex items-center justify-center shrink-0">
-                      {currentUser.name.charAt(0).toUpperCase()}
+                      {safeUserName.charAt(0).toUpperCase()}
                     </div>
                   )}
                   <div className="truncate">
                     <p className="text-xs font-bold text-slate-800 dark:text-slate-200 truncate">
-                      {currentStaff ? currentStaff.name : currentUser.name}
+                      {currentStaff ? safeStaffName : safeUserName}
                     </p>
                     <p className="text-3xs text-slate-500 truncate">
                       {currentStaff 
-                        ? `Staff • ${currentStaff.role}` 
-                        : (currentUser.email || currentUser.role.replace('_', ' '))}
+                        ? `Staff • ${safeStaffRole}` 
+                        : (currentUser?.email || safeUserRole)}
                     </p>
                   </div>
                 </div>
@@ -724,10 +745,10 @@ export const AppShell: React.FC<LayoutProps> = ({
                         </span>
                       </div>
                       <p className="text-xs font-bold text-slate-900 dark:text-slate-100 truncate">
-                        {currentStaff ? currentStaff.name : (currentUser.name || 'Admin')}
+                        {currentStaff ? safeStaffName : safeUserName}
                       </p>
                       <p className="text-3xs text-slate-500 truncate mt-0.5">
-                        {isSuperAdmin ? 'System Developer • All Access' : currentStaff ? currentStaff.role.replace(/_/g, ' ') : 'Business Owner • Full Access'}
+                        {isSuperAdmin ? 'System Developer • All Access' : currentStaff ? safeStaffRole : 'Business Owner • Full Access'}
                       </p>
 
                       {currentStaff && !activeStaffUser && (
@@ -750,7 +771,7 @@ export const AppShell: React.FC<LayoutProps> = ({
                         Switch Staff (Test Permissions):
                       </p>
                       <div className="space-y-1 max-h-48 overflow-y-auto">
-                        {staffMembers.map(staff => (
+                        {safeStaffMembers.map(staff => (
                           <button
                             key={staff.id}
                             onClick={() => {
@@ -768,10 +789,10 @@ export const AppShell: React.FC<LayoutProps> = ({
                                 className="w-2 h-2 rounded-full shrink-0" 
                                 style={{ backgroundColor: staff.avatarColor || '#2563eb' }} 
                               />
-                              <span className="truncate">{staff.name}</span>
+                              <span className="truncate">{staff.name || 'Staff'}</span>
                             </div>
                             <span className="text-[10px] text-slate-400 capitalize shrink-0 ml-1">
-                              {staff.role.replace(/_/g, ' ')}
+                              {String(staff.role || 'staff').replace(/_/g, ' ')}
                             </span>
                           </button>
                         ))}
@@ -840,8 +861,8 @@ export const AppShell: React.FC<LayoutProps> = ({
                 onChange={(e) => setCurrentWarehouseId(e.target.value)}
                 className="w-full bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-md px-2.5 py-1.5 text-xs"
               >
-                {warehouses.map(w => (
-                  <option key={w.id} value={w.id}>{w.name}</option>
+                {safeWarehouses.map(w => (
+                  <option key={w.id} value={w.id}>{w.name || 'Store'}</option>
                 ))}
               </select>
             </div>
@@ -894,26 +915,26 @@ export const AppShell: React.FC<LayoutProps> = ({
                     className="w-7 h-7 rounded-full text-white text-xs font-semibold flex items-center justify-center shrink-0"
                     style={{ backgroundColor: currentStaff.avatarColor || '#2563eb' }}
                   >
-                    {currentStaff.name.charAt(0).toUpperCase()}
+                    {safeStaffName.charAt(0).toUpperCase()}
                   </div>
-                ) : currentUser.photoURL ? (
+                ) : currentUser?.photoURL ? (
                   <img 
                     src={currentUser.photoURL} 
-                    alt={currentUser.name} 
+                    alt={safeUserName} 
                     className="w-7 h-7 rounded-full object-cover shrink-0 ring-1 ring-blue-500/30" 
                     referrerPolicy="no-referrer"
                   />
                 ) : (
                   <div className="w-7 h-7 rounded-full bg-blue-100 dark:bg-blue-900/60 text-blue-700 dark:text-blue-300 text-xs font-semibold flex items-center justify-center shrink-0">
-                    {currentUser.name.charAt(0).toUpperCase()}
+                    {safeUserName.charAt(0).toUpperCase()}
                   </div>
                 )}
                 <div className="truncate flex-1">
                   <p className="text-xs font-medium text-slate-800 dark:text-slate-200 truncate">
-                    {currentStaff ? currentStaff.name : currentUser.name}
+                    {currentStaff ? safeStaffName : safeUserName}
                   </p>
                   <p className="text-3xs text-slate-500 truncate">
-                    {currentStaff ? currentStaff.role.replace(/_/g, ' ') : (currentUser.email || currentUser.role.replace('_', ' '))}
+                    {currentStaff ? safeStaffRole : (currentUser?.email || safeUserRole)}
                   </p>
                 </div>
               </div>
@@ -998,20 +1019,20 @@ export const AppShell: React.FC<LayoutProps> = ({
                   ? 'bg-slate-100 dark:bg-slate-800 border-slate-200 dark:border-slate-700'
                   : 'bg-blue-50 dark:bg-blue-950/50 border-blue-200/80 dark:border-blue-800/60'
               }`}
-              title={currentStaff ? `Active Staff: ${currentStaff.name}` : `Owner: ${currentUser.name} (Full Access)`}
+              title={currentStaff ? `Active Staff: ${safeStaffName}` : `Owner: ${safeUserName} (Full Access)`}
             >
               <div 
                 className="w-5 h-5 rounded-md flex items-center justify-center text-white text-[10px] font-black shrink-0"
                 style={{ backgroundColor: currentStaff ? (currentStaff.avatarColor || '#2563eb') : '#2563eb' }}
               >
-                {currentStaff ? (currentStaff.name.slice(0, 1) || 'S') : '👑'}
+                {currentStaff ? safeStaffName.slice(0, 1).toUpperCase() : '👑'}
               </div>
               <div className="text-left hidden sm:block">
                 <span className="text-xs font-bold text-slate-800 dark:text-slate-200 block leading-tight">
-                  {currentStaff ? currentStaff.name.split(' ')[0] : (currentUser.name?.split(' ')[0] || 'Owner')}
+                  {currentStaff ? safeStaffName.split(' ')[0] : safeUserName.split(' ')[0]}
                 </span>
                 <span className="text-[10px] text-slate-400 capitalize block leading-none font-medium">
-                  {currentStaff ? currentStaff.role.replace(/_/g, ' ') : 'Owner • Full Access'}
+                  {currentStaff ? safeStaffRole : 'Owner • Full Access'}
                 </span>
               </div>
             </div>
@@ -1144,7 +1165,7 @@ export const AppShell: React.FC<LayoutProps> = ({
             <div className="p-2 max-h-80 overflow-y-auto space-y-1 text-xs">
               {searchQuery ? (
                 <>
-                  {products
+                  {safeProducts
                     .filter(p => {
                       const q = String(searchQuery || '').toLowerCase();
                       return String(p.name || '').toLowerCase().includes(q) || 
@@ -1276,7 +1297,7 @@ export const AppShell: React.FC<LayoutProps> = ({
             <div className="grid grid-cols-2 gap-2 pt-2 border-t border-slate-100 dark:border-slate-800 text-center">
               <div className="p-2 rounded-lg bg-slate-50 dark:bg-slate-800/50">
                 <span className="text-3xs text-slate-400 uppercase font-black block">Live Tables</span>
-                <span className="text-sm font-bold text-slate-800 dark:text-slate-200">{diningTables.length} Active</span>
+                <span className="text-sm font-bold text-slate-800 dark:text-slate-200">{safeDiningTables.length} Active</span>
               </div>
               <div className="p-2 rounded-lg bg-slate-50 dark:bg-slate-800/50">
                 <span className="text-3xs text-slate-400 uppercase font-black block">Active KOT/BOT</span>

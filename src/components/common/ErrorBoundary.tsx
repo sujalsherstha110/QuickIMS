@@ -1,5 +1,6 @@
 import React, { Component, ReactNode, ErrorInfo } from 'react';
 import { AlertTriangle, RefreshCw, Home } from 'lucide-react';
+import { pruneCorruptedLocalStorage } from '../../utils/safeStorage';
 
 interface Props {
   children: ReactNode;
@@ -25,6 +26,11 @@ export class ErrorBoundary extends Component<Props, State> {
   }
 
   handleReload = () => {
+    try {
+      pruneCorruptedLocalStorage();
+    } catch {
+      // ignore
+    }
     if ('caches' in window) {
       caches.keys().then(keys => {
         keys.forEach(k => caches.delete(k));
@@ -39,10 +45,11 @@ export class ErrorBoundary extends Component<Props, State> {
       const settings = localStorage.getItem('quickims_settings');
       localStorage.clear();
       if (settings) {
+        JSON.parse(settings);
         localStorage.setItem('quickims_settings', settings);
       }
     } catch {
-      // ignore
+      // ignore corrupted settings
     }
     window.location.href = '/';
   };

@@ -29,8 +29,12 @@ export const parseCachedStaffSession = (raw: string | null | undefined): StaffMe
   if (!raw) return null;
   try {
     const parsed = JSON.parse(raw) as StaffMember;
-    if (parsed && parsed.id && parsed.name) {
-      return parsed;
+    if (parsed && typeof parsed === 'object' && parsed.id && parsed.name) {
+      return {
+        ...parsed,
+        name: String(parsed.name || 'Staff'),
+        role: String(parsed.role || 'staff')
+      };
     }
   } catch {
     return null;
@@ -39,11 +43,11 @@ export const parseCachedStaffSession = (raw: string | null | undefined): StaffMe
 };
 
 export const buildUserContextFromStaff = (staff: StaffMember): MinimalUserContext => {
-  const roleStr = String(staff.role || '').toLowerCase();
+  const roleStr = String(staff?.role || '').toLowerCase();
   return {
-    id: staff.id,
-    name: staff.name,
-    email: staff.email || `${staff.username || staff.employeeCode}@quickims.np`,
+    id: String(staff?.id || 'staff-unknown'),
+    name: String(staff?.name || 'Staff'),
+    email: staff?.email || `${staff?.username || staff?.employeeCode || 'staff'}@quickims.np`,
     role: roleStr.includes('manager') || roleStr.includes('admin') ? 'admin' : 'sales',
     branchId: 'wh-main',
   };
