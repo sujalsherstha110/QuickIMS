@@ -1885,6 +1885,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const tableDraftsRef = useRef<Record<string, TableDraftOrder>>(tableDrafts);
   useEffect(() => { tableDraftsRef.current = tableDrafts; }, [tableDrafts]);
+  // Prevents stale live_state/tables snapshots from resurrecting a table's draft right after firing or settling
+  const clearedDraftGuardRef = useRef<Map<string, number>>(new Map());
 
   const diningTablesRef = useRef<DiningTable[]>(diningTables);
   useEffect(() => { diningTablesRef.current = diningTables; }, [diningTables]);
@@ -2165,7 +2167,16 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       if (activeTenantRef.current !== listenerTenantId) return;
       if (snap.exists()) {
         const data = snap.data();
-        const incomingDrafts: Record<string, TableDraftOrder> = (data.tableDrafts && typeof data.tableDrafts === 'object') ? data.tableDrafts : {};
+        const rawDrafts: Record<string, TableDraftOrder> = (data.tableDrafts && typeof data.tableDrafts === 'object') ? data.tableDrafts : {};
+        const nowSnapMs = Date.now();
+        const incomingDrafts: Record<string, TableDraftOrder> = {};
+        Object.entries(rawDrafts).forEach(([k, v]) => {
+          const clearedAt = clearedDraftGuardRef.current.get(k);
+          if (clearedAt && nowSnapMs - clearedAt < 10000) {
+            return;
+          }
+          incomingDrafts[k] = v;
+        });
         setTableDrafts(incomingDrafts);
         tableDraftsRef.current = incomingDrafts;
         localStorage.setItem('quickims_table_drafts', JSON.stringify(incomingDrafts));
@@ -2394,12 +2405,23 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
                   activeKOTCount: 0
                 };
               }
+              const activeTableTickets = kitchenTicketsRef.current.filter(
+                k => !k.isSettled && k.status !== 'cancelled' && doesTicketBelongToTable(k, base, clean)
+              );
+              const earliestTicketAt = activeTableTickets.reduce(
+                (min, k) => (k.createdAt ? Math.min(min, k.createdAt) : min),
+                Infinity
+              );
+              const resolvedOpenedAt =
+                current?.openedAt ||
+                layoutT.openedAt ||
+                (Number.isFinite(earliestTicketAt) ? earliestTicketAt : undefined);
               return {
                 ...layoutT,
                 status: metrics.status,
                 currentGuests: current?.currentGuests ?? layoutT.currentGuests,
                 assignedWaiter: current?.assignedWaiter || layoutT.assignedWaiter,
-                openedAt: current?.openedAt || layoutT.openedAt,
+                openedAt: resolvedOpenedAt,
                 lastOrderAt: current?.lastOrderAt || layoutT.lastOrderAt,
                 subtotal: metrics.subtotal,
                 totalWithTax: metrics.totalWithTax,
@@ -2646,17 +2668,25 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   // Multi-Device Table & Cart Sync Helper (strictly ordered to prevent out-of-order writes)
   const syncLiveTablesToFirestore = async (tables: DiningTable[], drafts?: Record<string, TableDraftOrder>) => {
     const activeDrafts = drafts !== undefined ? drafts : tableDraftsRef.current;
+    const nextDrafts: Record<string, TableDraftOrder> = { ...(activeDrafts || {}) };
+    const nowGuardMs = Date.now();
+    clearedDraftGuardRef.current.forEach((clearedAt, guardTableId) => {
+      if (nowGuardMs - clearedAt < 10000) {
+        delete nextDrafts[guardTableId];
+      } else {
+        clearedDraftGuardRef.current.delete(guardTableId);
+      }
+    });
+
     const payload: any = {
       tables,
-      tableDrafts: activeDrafts,
-      updatedAt: Date.now(),
+      tableDrafts: nextDrafts,
+      updatedAt: nowGuardMs,
       updatedBy: resolveOperatorIdentity(activePOSStaff, activeStaffUser, currentUser).operatorName
     };
     localStorage.setItem('quickims_tables', JSON.stringify(tables));
     localStorage.setItem('restro_tables', JSON.stringify(tables));
-    if (activeDrafts) {
-      localStorage.setItem('quickims_table_drafts', JSON.stringify(activeDrafts));
-    }
+    localStorage.setItem('quickims_table_drafts', JSON.stringify(nextDrafts));
 
     const seq = ++tableSyncSeqRef.current;
     const targetTenant = activeTenantRef.current || restaurantId;
@@ -5748,12 +5778,22 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         targetTableNumber = t.tableNumber || tableId;
         const cleanIncomingWaiter = waiterName && !(preferredStaff && isPlaceholderOperatorName(waiterName)) ? waiterName : undefined;
         const cleanExistingWaiter = t.assignedWaiter && !(preferredStaff && isPlaceholderOperatorName(t.assignedWaiter)) ? t.assignedWaiter : undefined;
+        const activeTicketsForTable = kitchenTicketsRef.current.filter(
+          k => !k.isSettled && k.status !== 'cancelled' && doesTicketBelongToTable(k, t, currentTables)
+        );
+        const earliestActiveTicketAt = activeTicketsForTable.reduce(
+          (min, k) => (k.createdAt ? Math.min(min, k.createdAt) : min),
+          Infinity
+        );
+        const resolvedOpenedAt =
+          t.openedAt ||
+          (Number.isFinite(earliestActiveTicketAt) ? earliestActiveTicketAt : Date.now());
         return {
           ...t,
-          status: 'seated' as const,
+          status: activeTicketsForTable.length > 0 ? ('kot_fired' as const) : ('seated' as const),
           currentGuests: guestsCount,
           assignedWaiter: cleanIncomingWaiter || cleanExistingWaiter || operatorOrUserName,
-          openedAt: t.openedAt || Date.now()
+          openedAt: resolvedOpenedAt
         };
       }
       return t;
@@ -5896,6 +5936,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       return;
     }
 
+    // User is actively saving a non-empty draft -> lift any prior cleared-draft guard for this table
+    clearedDraftGuardRef.current.delete(tableId);
+
     const nextDrafts: Record<string, TableDraftOrder> = {
       ...tableDraftsRef.current,
       [tableId]: {
@@ -5957,6 +6000,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       return;
     }
 
+    clearedDraftGuardRef.current.set(tableId, Date.now());
     const nextDrafts: Record<string, TableDraftOrder> = { ...tableDraftsRef.current };
     delete nextDrafts[tableId];
     setTableDrafts(nextDrafts);
@@ -6228,17 +6272,12 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     });
 
     // Clear draft order for this table immediately now that it has been sent to kitchen / bar
+    clearedDraftGuardRef.current.set(params.tableId, Date.now());
     const cleanDrafts = { ...tableDraftsRef.current };
     delete cleanDrafts[params.tableId];
     setTableDrafts(cleanDrafts);
     tableDraftsRef.current = cleanDrafts;
     localStorage.setItem('quickims_table_drafts', JSON.stringify(cleanDrafts));
-
-    if (db) {
-      updateDoc(doc(db, 'restaurants', restaurantId, 'live_state', 'tables'), {
-        [`tableDrafts.${params.tableId}`]: deleteField()
-      }).catch(() => null);
-    }
 
     // Update table status to 'kot_fired' and compute exact subtotal from all active tickets
     const allTicketsForTable = kitchenTicketsRef.current;
@@ -7120,6 +7159,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
       // Synchronously settle local drafts, tickets, and table status BEFORE awaiting Firestore
       // so fast table re-clicks or floor-plan return never show ghost occupied tables or unsettled BOTs.
+      const clearGuardTs = Date.now();
+      clearedDraftGuardRef.current.set(tableId, clearGuardTs);
+      clearedDraftGuardRef.current.set(targetTableId, clearGuardTs);
       const cleanDrafts = { ...tableDraftsRef.current };
       delete cleanDrafts[tableId];
       delete cleanDrafts[targetTableId];
@@ -7171,12 +7213,37 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       localStorage.setItem('restro_tables', JSON.stringify(finalTables));
       setDiningTables(finalTables);
 
-      // When online for a real dining table, check server state atomically so two cashiers never settle the same table twice
+      // Start sale persistence & ticket settlement writes immediately in parallel instead of blocking behind runTransaction
+      const alreadyRecorded = salesRef.current.some(
+        s => s.id === invoice.id || (s.invoiceNumber && s.invoiceNumber === invoice.invoiceNumber)
+      );
+      const recordSalePromise = alreadyRecorded
+        ? Promise.resolve(invoice)
+        : recordSale(invoice).catch(err => {
+            console.warn('Parallel recordSale notice:', err);
+            return invoice;
+          });
+
+      if (db && restaurantId && restaurantId !== 'restro_guest') {
+        ticketsToPersist.forEach(t => {
+          ticketUpdatePromises.push(
+            updateDoc(doc(db, 'restaurants', restaurantId, 'kitchen_tickets', t.id), {
+              status: t.status,
+              items: sanitizeForFirestore(t.items),
+              isSettled: true,
+              settledAt: t.settledAt,
+              updatedAt: t.updatedAt
+            }).catch(err => console.warn('Ticket settle write warning:', err))
+          );
+        });
+      }
+
+      // Bounded multi-device table lock check (max 2.5s so contended/flaky WiFi never stalls checkout)
       let settledRemotelyViaTransaction = false;
       if (!isCounterOrTakeaway && db && restaurantId && restaurantId !== 'restro_guest' && typeof navigator !== 'undefined' && navigator.onLine) {
         try {
           const tablesDocRef = doc(db, 'restaurants', restaurantId, 'live_state', 'tables');
-          const txResult = await runTransaction(db, async (tx) => {
+          const txPromise = runTransaction(db, async (tx) => {
             const snap = await tx.get(tablesDocRef);
             if (!snap.exists()) {
               return { alreadySettledByOtherDevice: false, committed: false };
@@ -7222,7 +7289,13 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             return { alreadySettledByOtherDevice: false, committed: true };
           });
 
+          const timeoutFallback = new Promise<{ alreadySettledByOtherDevice: boolean; committed: boolean }>(resolve =>
+            setTimeout(() => resolve({ alreadySettledByOtherDevice: false, committed: false }), 2500)
+          );
+          const txResult = await Promise.race([txPromise, timeoutFallback]);
+
           if (txResult.alreadySettledByOtherDevice) {
+            await recordSalePromise;
             if (salesRef.current.some(s => s.id === invoice.id)) {
               await deleteSaleInvoice(invoice.id, { skipAuditLog: true }).catch(() => {});
             }
@@ -7230,42 +7303,13 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           }
           settledRemotelyViaTransaction = txResult.committed;
         } catch {
-          // Offline or transient network error -> continue gracefully with local + queued sync
+          // Offline, timeout, or transient network error -> continue gracefully with queued sync
         }
       }
 
-      // If invoice is already recorded in salesRef/sales, avoid duplicate recordSale & double Firestore blocking
-      const alreadyRecorded = salesRef.current.some(s => s.id === invoice.id || (s.invoiceNumber && s.invoiceNumber === invoice.invoiceNumber));
-      if (!alreadyRecorded) {
-        await recordSale(invoice);
-      }
-
-      if (!settledRemotelyViaTransaction) {
-        try {
-          if (db && restaurantId && restaurantId !== 'restro_guest') {
-            updateDoc(doc(db, 'restaurants', restaurantId, 'live_state', 'tables'), {
-              [`tableDrafts.${targetTableId}`]: deleteField()
-            }).catch(() => null);
-          }
-        } catch {}
-      }
-
-      if (db && restaurantId && restaurantId !== 'restro_guest') {
-        ticketsToPersist.forEach(t => {
-          ticketUpdatePromises.push(
-            updateDoc(doc(db, 'restaurants', restaurantId, 'kitchen_tickets', t.id), {
-              status: t.status,
-              items: sanitizeForFirestore(t.items),
-              isSettled: true,
-              settledAt: t.settledAt,
-              updatedAt: t.updatedAt
-            }).catch(err => console.warn('Ticket settle write warning:', err))
-          );
-        });
-      }
-
-      // Await Firestore updates in parallel
+      // Complete all parallel persistence tasks without holding up UI transitions
       await Promise.all([
+        recordSalePromise,
         ...ticketUpdatePromises,
         settledRemotelyViaTransaction
           ? Promise.resolve()

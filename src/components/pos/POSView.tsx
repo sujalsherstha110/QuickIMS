@@ -801,7 +801,8 @@ export const POSView: React.FC = () => {
   const isHydratingRef = React.useRef(false);
   const hydratingTimerRef = React.useRef<ReturnType<typeof setTimeout> | null>(null);
   const isFiringRef = React.useRef(false);
-  const isSettlingActionRef = React.useRef(false);
+  const settlingSessionsRef = React.useRef<Set<string>>(new Set());
+  const draftSectionRef = React.useRef<HTMLDivElement>(null);
 
   const scheduleEndHydration = (delayMs: number = 80) => {
     if (hydratingTimerRef.current) {
@@ -843,6 +844,10 @@ export const POSView: React.FC = () => {
       setSearchQuery('');
       scheduleEndHydration(80);
       setIsSettlingBill(false);
+      setIsCompletingSale(false);
+      setIsSubmittingSettlement(false);
+      setCompletedInvoice(null);
+      setCompletedTable(null);
       return () => {
         if (hydratingTimerRef.current) {
           clearTimeout(hydratingTimerRef.current);
@@ -862,6 +867,10 @@ export const POSView: React.FC = () => {
       setSalesNotes('');
       setSearchQuery('');
       setIsSettlingBill(false);
+      setIsCompletingSale(false);
+      setIsSubmittingSettlement(false);
+      setCompletedInvoice(null);
+      setCompletedTable(null);
     }
   }, [selectedTableId]);
 
@@ -1395,19 +1404,21 @@ export const POSView: React.FC = () => {
     setPaidAmountInput('');
     setSplitCashInput('');
     setSplitFonepayInput('');
+    setIsCompletingSale(false);
+    setIsSubmittingSettlement(false);
     setIsSettlingBill(true);
   };
 
   // Complete Sale & Print Bill (Prepares sale and opens confirmation popup instantly)
   const performCompleteSaleAndPrint = (authorizedStaff?: StaffMember | null) => {
     if (!canSettleBill || isDiscountOverLimit || isWalkInCreditBlocked || isSplitInvalid) return;
-    if ((activeDiningTable && cart.length > 0) || allBillItems.length === 0 || isCompletingSale || isSettlingActionRef.current) return;
+    const sessionKey = activeDiningTable?.id || (isTakeawayMode ? 'takeaway-counter' : 'counter');
+    if ((activeDiningTable && cart.length > 0) || allBillItems.length === 0 || isCompletingSale || settlingSessionsRef.current.has(sessionKey)) return;
     setIsCompletingSale(true);
 
     try {
       const warehouse = warehouses.find(w => w.id === currentWarehouseId) || warehouses[0] || { id: 'wh-main', name: 'Main Kitchen / Store' };
       
-      const sessionKey = activeDiningTable?.id || (isTakeawayMode ? 'takeaway-counter' : 'counter');
       const existingSession = sessionInvoiceMap[sessionKey];
 
       // Reuse same invoice number if staff previously settled or adjusted this bill
@@ -1495,7 +1506,8 @@ export const POSView: React.FC = () => {
 
   const handleFinalCompleteSaleAndPrint = () => {
     if (!canSettleBill || isDiscountOverLimit || isWalkInCreditBlocked || isSplitInvalid) return;
-    if ((activeDiningTable && cart.length > 0) || allBillItems.length === 0 || isCompletingSale || isSettlingActionRef.current) return;
+    const sessionKey = activeDiningTable?.id || (isTakeawayMode ? 'takeaway-counter' : 'counter');
+    if ((activeDiningTable && cart.length > 0) || allBillItems.length === 0 || isCompletingSale || settlingSessionsRef.current.has(sessionKey)) return;
     executeWithPinIfRequired(
       {
         title: 'Enter PIN to Settle Final Bill',
@@ -1509,25 +1521,27 @@ export const POSView: React.FC = () => {
 
   // Dismiss invoice settlement popup without printing and navigate back to floor plan
   const handleDismissCompletedInvoice = async () => {
-    if (!completedInvoice || isSettlingActionRef.current) return;
-    isSettlingActionRef.current = true;
-    setIsSubmittingSettlement(true);
-
+    if (!completedInvoice) return;
     const invoiceToFinalize = { ...completedInvoice };
     const tableToSettle = completedTable || activeDiningTable;
     const isTakeaway = isTakeawayMode;
 
     const sessionKey = (tableToSettle?.id) || (isTakeaway ? 'takeaway-counter' : 'counter');
+    if (settlingSessionsRef.current.has(sessionKey)) return;
+    settlingSessionsRef.current.add(sessionKey);
+
     setSessionInvoiceMap(prev => {
       const next = { ...prev };
       delete next[sessionKey];
       return next;
     });
 
-    // Immediately dismiss modal and navigate to floor plan
+    // Immediately dismiss modal, clear completion flags, and navigate to floor plan
     setCompletedInvoice(null);
     setCompletedTable(null);
     setIsSettlingBill(false);
+    setIsCompletingSale(false);
+    setIsSubmittingSettlement(false);
     setSelectedTableId(null);
     setIsTakeawayMode(false);
     setCart([]);
@@ -1557,33 +1571,33 @@ export const POSView: React.FC = () => {
     } catch (err) {
       console.error('Error settling bill:', err);
     } finally {
-      isSettlingActionRef.current = false;
-      setIsSubmittingSettlement(false);
-      setIsCompletingSale(false);
+      settlingSessionsRef.current.delete(sessionKey);
     }
   };
 
   // Print bill from settlement popup and navigate back to floor plan
   const handlePrintAndDismissCompletedInvoice = () => {
-    if (!completedInvoice || isSettlingActionRef.current) return;
-    isSettlingActionRef.current = true;
-    setIsSubmittingSettlement(true);
-
+    if (!completedInvoice) return;
     const invoiceToFinalize = { ...completedInvoice };
     const tableToSettle = completedTable || activeDiningTable;
     const isTakeaway = isTakeawayMode;
 
     const sessionKey = (tableToSettle?.id) || (isTakeaway ? 'takeaway-counter' : 'counter');
+    if (settlingSessionsRef.current.has(sessionKey)) return;
+    settlingSessionsRef.current.add(sessionKey);
+
     setSessionInvoiceMap(prev => {
       const next = { ...prev };
       delete next[sessionKey];
       return next;
     });
 
-    // Immediately dismiss modal and navigate to floor plan
+    // Immediately dismiss modal, clear completion flags, and navigate to floor plan
     setCompletedInvoice(null);
     setCompletedTable(null);
     setIsSettlingBill(false);
+    setIsCompletingSale(false);
+    setIsSubmittingSettlement(false);
     setSelectedTableId(null);
     setIsTakeawayMode(false);
     setCart([]);
@@ -1619,19 +1633,17 @@ export const POSView: React.FC = () => {
       } catch (err) {
         console.error('Error settling bill:', err);
       } finally {
-        isSettlingActionRef.current = false;
-        setIsSubmittingSettlement(false);
-        setIsCompletingSale(false);
+        settlingSessionsRef.current.delete(sessionKey);
       }
     })();
   };
 
   // Go back to adjust bill: instantaneously return to Settle Bill drawer with all bill items intact
   const handleGoBackToAdjustBill = () => {
-    if (isSettlingActionRef.current) return;
+    const sessionKey = (completedTable?.id || activeDiningTable?.id) || (isTakeawayMode ? 'takeaway-counter' : 'counter');
+    if (settlingSessionsRef.current.has(sessionKey)) return;
     // Preserve current invoice number & id so subsequent re-settlement keeps the same invoice number
     if (completedInvoice) {
-      const sessionKey = (completedTable?.id || activeDiningTable?.id) || (isTakeawayMode ? 'takeaway-counter' : 'counter');
       setSessionInvoiceMap(prev => ({
         ...prev,
         [sessionKey]: {
@@ -1910,7 +1922,9 @@ export const POSView: React.FC = () => {
           setCart([]);
           setKitchenSpecialNotes('');
           setIsFiringOrder(false);
-          dispatchTicketsPrint(kitchenTicket || null, barTicket || null);
+          setTimeout(() => {
+            dispatchTicketsPrint(kitchenTicket || null, barTicket || null);
+          }, 0);
         }
       });
 
@@ -2247,6 +2261,10 @@ export const POSView: React.FC = () => {
     setSelectedTableId(null);
     setIsTakeawayMode(false);
     setIsSettlingBill(false);
+    setIsCompletingSale(false);
+    setIsSubmittingSettlement(false);
+    setCompletedInvoice(null);
+    setCompletedTable(null);
     setSearchQuery('');
   };
 
@@ -2278,6 +2296,11 @@ export const POSView: React.FC = () => {
                 onClick={() => {
                   if (!canCreateOrder) return;
                   setSelectedTableId(null);
+                  setIsSettlingBill(false);
+                  setIsCompletingSale(false);
+                  setIsSubmittingSettlement(false);
+                  setCompletedInvoice(null);
+                  setCompletedTable(null);
                   setIsTakeawayMode(true);
                 }}
                 title={!canCreateOrder ? 'Order creation is restricted for your role' : 'Start Quick Takeaway / Counter order'}
@@ -3177,7 +3200,10 @@ export const POSView: React.FC = () => {
             <div className="p-3 border-b border-slate-200 dark:border-slate-800 bg-slate-50/90 dark:bg-slate-800/60 flex items-center justify-between shrink-0">
               <button
                 type="button"
-                onClick={() => setIsSettlingBill(false)}
+                onClick={() => {
+                  setIsSettlingBill(false);
+                  setIsCompletingSale(false);
+                }}
                 className="flex items-center gap-1.5 text-xs font-bold text-slate-700 hover:text-blue-600 dark:text-slate-300 dark:hover:text-blue-400 cursor-pointer transition-colors"
               >
                 <ArrowLeft className="w-4 h-4 text-blue-600 dark:text-blue-400" />
@@ -3722,7 +3748,7 @@ export const POSView: React.FC = () => {
 
                   {/* 1. NEW ITEMS TO FIRE (DRAFT / NEW ROUND) - POSITIONED AT TOP FOR IMMEDIATE ACCESS & EDITING */}
                   {cart.length > 0 && (
-                    <div className="space-y-1.5 pt-0.5">
+                    <div ref={draftSectionRef} className="space-y-1.5 pt-0.5">
                       <div className="flex items-center justify-between px-2.5 py-1.5 rounded-xl bg-blue-50/90 dark:bg-blue-950/70 border border-blue-200 dark:border-blue-800 shadow-2xs">
                         <div className="flex items-center gap-1.5 text-xs font-black text-blue-800 dark:text-blue-200">
                           <Plus className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400" />
@@ -4274,9 +4300,18 @@ export const POSView: React.FC = () => {
 
               {/* Alert text below the button when unfired draft items exist */}
               {Boolean(activeDiningTable) && cart.length > 0 && (
-                <div className="flex items-center gap-2 px-3 py-2 rounded-xl bg-amber-50 dark:bg-amber-950/60 border border-amber-300 dark:border-amber-800 text-amber-800 dark:text-amber-200 text-xs font-semibold leading-snug">
-                  <AlertCircle className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0" />
-                  <span>Please manage above items before generating the final bill</span>
+                <div className="flex items-center justify-between gap-2 px-3 py-2 rounded-xl bg-amber-50 dark:bg-amber-950/60 border border-amber-300 dark:border-amber-800 text-amber-800 dark:text-amber-200 text-xs font-semibold leading-snug">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <AlertCircle className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0" />
+                    <span>Please manage above items before generating the final bill</span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => draftSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' })}
+                    className="shrink-0 text-xs font-extrabold text-amber-900 dark:text-amber-200 underline hover:opacity-80 cursor-pointer"
+                  >
+                    View Draft ↑
+                  </button>
                 </div>
               )}
             </div>
