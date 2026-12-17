@@ -36,6 +36,7 @@ import {
 import {
   computeItemBaseUnitPrice,
   extractKOTItemAddons,
+  isKotExpired,
   resolveItemRoutingStation
 } from '../utils/ticketOrderUtils';
 import {
@@ -1720,59 +1721,23 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         }
 
         const hydrated = clean.map(t => {
-          const tableKOTs = localKOTs.filter((k: any) => {
-            if (k.isSettled || k.status === 'cancelled') return false;
-            const isMatch = (k.tableId === t.id || (t.tableNumber && k.tableNumber === t.tableNumber));
-            if (!isMatch) return false;
-            if (t.openedAt && k.createdAt && k.createdAt < (t.openedAt - 120000)) return false;
-            if (k.createdAt && k.createdAt < (Date.now() - 24 * 3600 * 1000)) return false;
-            return true;
-          });
-          const firedSubtotal = tableKOTs.reduce((sum: number, k: any) => 
-            sum + (k.items || []).reduce((is: number, it: any) => is + ((it.unitPrice || 0) * (it.quantity || 1)), 0), 0
+          const metrics = computeTableMetrics(
+            t,
+            localKOTs,
+            localDrafts,
+            clean,
+            settings.taxInclusivePricing !== false,
+            settings.defaultVatRate || 13
           );
-          const hasActiveKOT = tableKOTs.length > 0;
-          const hasDraft = localDrafts[t.id] && Array.isArray(localDrafts[t.id].cart) && localDrafts[t.id].cart.length > 0;
-          const draftSubtotal = hasDraft ? localDrafts[t.id].cart.reduce((s: number, it: any) => s + (it.quantity * it.unitPrice), 0) : 0;
-          const realSubtotal = firedSubtotal + draftSubtotal;
-
-          if (hasActiveKOT) {
-            return {
-              ...t,
-              status: 'kot_fired' as const,
-              subtotal: realSubtotal,
-              totalWithTax: Math.round(realSubtotal * 1.13),
-              activeKOTCount: tableKOTs.length
-            };
-          }
-          if (hasDraft) {
-            return {
-              ...t,
-              status: 'draft' as const,
-              subtotal: draftSubtotal,
-              totalWithTax: Math.round(draftSubtotal * 1.13),
-              activeKOTCount: 0
-            };
-          }
-          if (t.currentGuests && t.currentGuests > 0) {
-            return {
-              ...t,
-              status: 'seated' as const,
-              subtotal: 0,
-              totalWithTax: 0,
-              activeKOTCount: 0
-            };
+          if (metrics.status === 'available') {
+            return makeAvailableTable(t);
           }
           return {
             ...t,
-            status: 'available' as const,
-            currentGuests: undefined,
-            assignedWaiter: undefined,
-            openedAt: undefined,
-            lastOrderAt: undefined,
-            subtotal: 0,
-            totalWithTax: 0,
-            activeKOTCount: 0
+            status: metrics.status,
+            subtotal: metrics.subtotal,
+            totalWithTax: metrics.totalWithTax,
+            activeKOTCount: metrics.activeKOTCount
           };
         });
 
@@ -1878,14 +1843,6 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }
     return {};
   });
-
-  const KOT_RETENTION_MS = 24 * 60 * 60 * 1000;
-  const isKotExpired = (k: Partial<KitchenOrderTicket> | null | undefined, nowMs: number = Date.now()): boolean => {
-    if (!k) return true;
-    const refTs = Number(k.createdAt || k.updatedAt || k.settledAt || 0);
-    if (!refTs || Number.isNaN(refTs)) return false;
-    return (nowMs - refTs) >= KOT_RETENTION_MS;
-  };
 
   const [kitchenTickets, setKitchenTickets] = useState<KitchenOrderTicket[]>(() => {
     const isCleared = localStorage.getItem('quickims_data_cleared') === 'true';

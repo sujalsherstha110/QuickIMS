@@ -5,8 +5,7 @@ import {
 } from 'lucide-react';
 import { useApp } from '../../context/AppContext';
 import { KitchenOrderTicket, KOTItem } from '../../types';
-
-const KOT_RETENTION_MS = 24 * 60 * 60 * 1000;
+import { isKotExpired } from '../../utils/ticketOrderUtils';
 
 const formatElapsedDuration = (elapsedMinutes: number): string => {
   if (elapsedMinutes < 60) return `${elapsedMinutes}m`;
@@ -52,12 +51,11 @@ export const BarBOTView: React.FC = () => {
            lower.includes('wine') || lower.includes('whiskey') || lower.includes('gin');
   };
 
-  // Filter tickets that contain Bar items and are within the 24-hour retention window
+  // Filter tickets that contain Bar items (unsettled tickets never expire; settled/cancelled clear after 24h)
   const barSourceTickets = useMemo(() => {
     return kitchenTickets
       .filter(ticket => {
-        const refTime = Number(ticket.createdAt || ticket.updatedAt || ticket.settledAt || nowMs);
-        if (nowMs - refTime >= KOT_RETENTION_MS) return false;
+        if (isKotExpired(ticket, nowMs)) return false;
         // Exclude pure kitchen tickets with no bar items
         const hasBarItems = (ticket.items || []).some(i => i && (i.routingStation === 'bar' || isBeverageItem(i)));
         if (ticket.destinationStation === 'kitchen' && ticket.ticketType === 'KOT' && !hasBarItems) return false;

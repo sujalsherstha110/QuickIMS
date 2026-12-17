@@ -79,9 +79,6 @@ export const computeTableMetrics = (
     if (table.openedAt && k.createdAt && k.createdAt < table.openedAt - 120000) {
       return false;
     }
-    if (k.createdAt && k.createdAt < now - 24 * 3600 * 1000) {
-      return false;
-    }
     return true;
   });
 
@@ -171,7 +168,6 @@ const isTicketActiveForTable = (
 ): boolean => {
   if (k.isSettled || k.status === 'cancelled') return false;
   if (!doesTicketBelongToTable(k, table, allTables)) return false;
-  if (k.createdAt && k.createdAt < now - 24 * 3600 * 1000) return false;
   if (table.openedAt && k.createdAt && k.createdAt < table.openedAt - 120000) return false;
   return true;
 };
@@ -410,7 +406,7 @@ export const applyMergeTablesState = (params: {
     k => !k.isSettled && k.status !== 'cancelled' && doesTicketBelongToTable(k, targetTable, tables)
   );
   const earliestTicketAt = targetAndMovedTickets.reduce(
-    (min, t) => (t.createdAt && t.createdAt >= now - 24 * 3600 * 1000 ? Math.min(min, t.createdAt) : min),
+    (min, t) => (t.createdAt ? Math.min(min, t.createdAt) : min),
     Infinity
   );
   const candidateOpenedAt = Math.min(

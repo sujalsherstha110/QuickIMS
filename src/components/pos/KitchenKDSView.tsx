@@ -5,8 +5,7 @@ import {
 } from 'lucide-react';
 import { useApp } from '../../context/AppContext';
 import { KitchenOrderTicket, KOTItem } from '../../types';
-
-const KOT_RETENTION_MS = 24 * 60 * 60 * 1000;
+import { isKotExpired } from '../../utils/ticketOrderUtils';
 
 const formatElapsedDuration = (elapsedMinutes: number): string => {
   if (elapsedMinutes < 60) return `${elapsedMinutes}m`;
@@ -30,11 +29,10 @@ export const KitchenKDSView: React.FC = () => {
     return () => clearInterval(timer);
   }, []);
 
-  // Filter tickets that belong to the Kitchen and are within the 24-hour retention window
+  // Filter tickets that belong to the Kitchen (unsettled tickets never expire; settled/cancelled clear after 24h)
   const kitchenSourceTickets = useMemo(() => {
     return kitchenTickets.filter(k => {
-      const refTime = Number(k.createdAt || k.updatedAt || k.settledAt || nowMs);
-      if (nowMs - refTime >= KOT_RETENTION_MS) return false;
+      if (isKotExpired(k, nowMs)) return false;
       // Isolate bar tickets away from kitchen KDS
       if (k.destinationStation === 'bar' || k.ticketType === 'BOT') return false;
       // Has kitchen items or explicitly kitchen destination

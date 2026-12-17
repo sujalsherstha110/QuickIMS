@@ -397,8 +397,7 @@ export const POSView: React.FC = () => {
         matchesTable &&
         !k.isSettled &&
         k.status !== 'cancelled' &&
-        (!tbl.openedAt || (k.createdAt && k.createdAt >= (tbl.openedAt - 120000))) &&
-        (!k.createdAt || k.createdAt >= (Date.now() - 24 * 3600 * 1000))
+        (!tbl.openedAt || (k.createdAt && k.createdAt >= (tbl.openedAt - 120000)))
       );
     });
     // Exclude cancelled items from fired subtotal and item count

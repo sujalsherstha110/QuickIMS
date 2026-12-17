@@ -112,6 +112,44 @@ export const deduplicateTickets = (tickets: KitchenOrderTicket[]): KitchenOrderT
   return Array.from(map.values());
 };
 
+export const KOT_RETENTION_MS = 24 * 60 * 60 * 1000;
+
+/**
+ * Returns true if the KOT/BOT ticket represents an open, unsettled bill/order.
+ * Unsettled orders must remain visible across POS, KDS, BOT, Floor Plan, and Dashboard
+ * indefinitely until explicitly settled or voided/cancelled.
+ */
+export const isTicketUnsettledAndOpen = (
+  k: Partial<KitchenOrderTicket> | null | undefined
+): boolean => {
+  if (!k) return false;
+  if (k.isSettled) return false;
+  if (k.status === 'cancelled') return false;
+  if (
+    Array.isArray(k.items) &&
+    k.items.length > 0 &&
+    k.items.every(item => item?.status === 'cancelled')
+  ) {
+    return false;
+  }
+  return true;
+};
+
+/**
+ * Only settled or fully cancelled tickets expire after KOT_RETENTION_MS (24h).
+ * Unsettled open tickets never expire automatically.
+ */
+export const isKotExpired = (
+  k: Partial<KitchenOrderTicket> | null | undefined,
+  nowMs: number = Date.now()
+): boolean => {
+  if (!k) return true;
+  if (isTicketUnsettledAndOpen(k)) return false;
+  const refTs = Number(k.settledAt || k.updatedAt || k.createdAt || 0);
+  if (!refTs || Number.isNaN(refTs)) return false;
+  return nowMs - refTs >= KOT_RETENTION_MS;
+};
+
 /**
  * Returns deduplicated, unsettled KOT/BOT tickets belonging strictly to the active table or takeaway session.
  */
@@ -122,7 +160,7 @@ export const getActiveTicketsForSession = (params: {
   isTakeawayMode: boolean;
   now?: number;
 }): KitchenOrderTicket[] => {
-  const { tickets, activeDiningTable, diningTables, isTakeawayMode, now = Date.now() } = params;
+  const { tickets, activeDiningTable, diningTables, isTakeawayMode } = params;
   const currentTableId = activeDiningTable?.id || (isTakeawayMode ? 'takeaway-counter' : null);
 
   if (!currentTableId && !isTakeawayMode) return [];
@@ -131,9 +169,6 @@ export const getActiveTicketsForSession = (params: {
   return uniqueTickets.filter(k => {
     if (k.isSettled) return false;
     if (activeDiningTable?.openedAt && k.createdAt && k.createdAt < activeDiningTable.openedAt - 120000) {
-      return false;
-    }
-    if (k.createdAt && k.createdAt < now - 24 * 3600 * 1000) {
       return false;
     }
     if (activeDiningTable) {

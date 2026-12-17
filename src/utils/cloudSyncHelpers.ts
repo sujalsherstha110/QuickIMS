@@ -8,7 +8,7 @@ import {
   TableDraftOrder
 } from '../types';
 import { normalizeSaleInvoicePayment } from './invoicePaymentUtils';
-import { computeTableMetrics, makeAvailableTable } from './tableOperations';
+import { computeTableMetrics, doesTicketBelongToTable, makeAvailableTable } from './tableOperations';
 
 const LEGACY_DUMMY_SECTION_IDS = new Set(['sec-indoor', 'sec-bar', 'sec-garden']);
 const LEGACY_DUMMY_SECTION_NAMES = new Set([
@@ -185,6 +185,23 @@ export function buildSyncedFloorAndTableState(params: {
       });
     }
 
+    const tableActiveTickets = activeTicketsList.filter(
+      k =>
+        !k.isSettled &&
+        k.status !== 'cancelled' &&
+        doesTicketBelongToTable(k, candidate, baseLayoutTables)
+    );
+    const earliestTicketCreatedAt = tableActiveTickets.reduce(
+      (min, k) => (k.createdAt ? Math.min(min, k.createdAt) : min),
+      Infinity
+    );
+    const resolvedOpenedAt =
+      liveT?.openedAt ||
+      layoutT.openedAt ||
+      (Number.isFinite(earliestTicketCreatedAt)
+        ? earliestTicketCreatedAt
+        : liveT?.lastOrderAt || Date.now());
+
     return {
       ...layoutT,
       ...(liveT || {}),
@@ -192,7 +209,7 @@ export function buildSyncedFloorAndTableState(params: {
       currentGuests:
         liveT?.currentGuests ?? (metrics.status === 'seated' ? layoutT.capacity || 2 : undefined),
       assignedWaiter: liveT?.assignedWaiter || layoutT.assignedWaiter,
-      openedAt: liveT?.openedAt || Date.now(),
+      openedAt: resolvedOpenedAt,
       lastOrderAt: liveT?.lastOrderAt || Date.now(),
       subtotal: metrics.subtotal,
       totalWithTax: metrics.totalWithTax,

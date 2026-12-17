@@ -138,11 +138,7 @@ export const DashboardView: React.FC<DashboardProps> = ({ onNavigate }) => {
   }, [realDiningTables]);
 
   const kotBotQueueStats = useMemo(() => {
-    const retentionMs = 24 * 60 * 60 * 1000;
-    const now = Date.now();
     const activeTickets = (kitchenTickets || []).filter(k => {
-      const refTime = Number(k.createdAt || k.updatedAt || k.settledAt || now);
-      if (now - refTime >= retentionMs) return false;
       const isVoided =
         k.status === 'cancelled' ||
         (Array.isArray(k.items) && k.items.length > 0 && k.items.every(i => i.status === 'cancelled'));
